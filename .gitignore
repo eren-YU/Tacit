@@ -1,0 +1,35 @@
+# Environment & Secrets
+.env
+*.env
+!.env.example
+personal-credentials.env
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+
+# Node / Web
+web/node_modules/
+web/dist/
+*.log
+
+# Local Cognitive Data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.tacit/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
