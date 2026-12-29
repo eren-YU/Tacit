@@ -446,9 +446,10 @@ async def test_settings_doctor_scheduler_and_full_disk_incineration(isolated_hom
     assert get_s.status_code == 200
     assert get_s.json()["settings"]["auto_scan_interval_minutes"] == 15
 
-    # State endpoint includes tracks & settings while keeping version 2.1.0
+    # State endpoint includes tracks & settings matching tacit.__version__
+    from tacit import __version__
     st = client.get("/api/v2/state").json()
-    assert st["version"] == "2.1.0"
+    assert st["version"] == __version__
     assert st["tracks"][0]["key"] == "CORE_SYS"
     assert st["settings"]["gateway"]["has_api_key"] is True
 

@@ -519,88 +519,35 @@ def test_export_wrapped_markdown_and_html(tmp_path: Path) -> None:
     assert "</html>" in html_doc
 
 
-# ── 3. tacit.mcp.server JSON-RPC 2.0 Tests ────────────────────────────────────
+# ── 3. tacit.mcp.server FastMCP SDK Tests ─────────────────────────────────────
 
 
-def test_mcp_lifecycle_ping_and_tools_list(seeded_db: TacitDB) -> None:
+@pytest.mark.asyncio
+async def test_mcp_lifecycle_ping_and_tools_list(seeded_db: TacitDB) -> None:
     from tacit.mcp import server as mcp_server
 
+    assert isinstance(mcp_server.READ_ONLY_TOOL_DEFINITIONS, list)
+    assert len(mcp_server.READ_ONLY_TOOL_DEFINITIONS) == 8
+    assert isinstance(mcp_server.WRITE_TOOL_DEFINITIONS, list)
+    assert len(mcp_server.WRITE_TOOL_DEFINITIONS) == 3
     assert isinstance(mcp_server.TOOL_DEFINITIONS, list)
-    assert len(mcp_server.TOOL_DEFINITIONS) == 8
+    assert len(mcp_server.TOOL_DEFINITIONS) == 11
 
-    init_resp = mcp_server.handle_rpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "pytest", "version": "1.0.0"},
-            },
-        },
-        seeded_db,
-    )
-    assert init_resp is not None
-    assert init_resp["jsonrpc"] == "2.0"
-    assert init_resp["id"] == 1
-    assert "error" not in init_resp
-    init_result = init_resp["result"]
-    assert "protocolVersion" in init_result
-    assert "capabilities" in init_result
-    assert init_result["serverInfo"]["name"] == "tacit-mcp"
-    assert init_result["serverInfo"]["version"]
-
-    notif_resp = mcp_server.handle_rpc_message(
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        seeded_db,
-    )
-    assert notif_resp is None
-
-    ping_resp = mcp_server.handle_rpc_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
-        seeded_db,
-    )
-    assert ping_resp is not None
-    assert ping_resp["jsonrpc"] == "2.0"
-    assert ping_resp["id"] == 2
-    assert "error" not in ping_resp
-    assert isinstance(ping_resp["result"], dict)
-
-    list_resp = mcp_server.handle_rpc_message(
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-        seeded_db,
-    )
-    assert list_resp is not None
-    assert list_resp["jsonrpc"] == "2.0"
-    assert list_resp["id"] == 3
-    tools = list_resp["result"]["tools"]
-    assert len(tools) == 8
-    names = {tool["name"] for tool in tools}
-    assert names == EXPECTED_MCP_TOOLS
+    server = mcp_server.create_mcp_server(db_path=str(seeded_db.path), client_name="pytest")
+    tools = await server.list_tools()
+    names = {tool.name for tool in tools}
+    assert EXPECTED_MCP_TOOLS.issubset(names)
+    assert {"tacit_record_knowledge", "tacit_feedback", "tacit_log_note"}.issubset(names)
     for tool in tools:
-        assert isinstance(tool.get("description"), str) and tool["description"].strip()
-        schema = tool.get("inputSchema")
-        assert isinstance(schema, dict) and schema.get("type") == "object"
+        assert isinstance(tool.description, str) and tool.description.strip()
+        assert isinstance(tool.inputSchema, dict) and tool.inputSchema.get("type") == "object"
 
 
 def test_mcp_tools_call_all_five_tools(seeded_db: TacitDB) -> None:
     from tacit.mcp import server as mcp_server
 
-    def call_tool(req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        resp = mcp_server.handle_rpc_message(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            },
-            seeded_db,
-        )
-        assert resp is not None
-        assert resp["jsonrpc"] == "2.0"
-        assert resp["id"] == req_id
-        return _extract_tool_payload(resp)
+    def call_tool(_req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return mcp_server.dispatch_tool(name, arguments, seeded_db, client_name="pytest")
 
     search_payload = call_tool(
         10,
@@ -666,7 +613,7 @@ def test_mcp_v2_folio_tools(seeded_db: TacitDB) -> None:
             "headline": "单包封版",
             "dayOverview": "All checks green.",
             "dayStats": [{"v": "0", "k": "leaks"}],
-            "openLoops": ["Cut v2.1.0 tag"],
+            "openLoops": ["Cut v3.2.0 tag"],
             "nextFirstCut": "Verify wheel contents.",
             "spectrum": [[10.0, 13.0, "ENGINEERING"]],
             "tiles": [
@@ -693,18 +640,8 @@ def test_mcp_v2_folio_tools(seeded_db: TacitDB) -> None:
         "2026-12-27T18:00:00+08:00",
     )
 
-    def call_tool(req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        resp = mcp_server.handle_rpc_message(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            },
-            seeded_db,
-        )
-        assert resp is not None
-        return _extract_tool_payload(resp)
+    def call_tool(_req_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return mcp_server.dispatch_tool(name, arguments, seeded_db, client_name="pytest")
 
     latest = call_tool(20, "tacit_get_latest_folio", {})
     assert latest["day"] == "2026-12-27"
@@ -716,50 +653,23 @@ def test_mcp_v2_folio_tools(seeded_db: TacitDB) -> None:
 
     baton = call_tool(22, "tacit_get_tomorrows_baton", {"day": "2026-12-27"})
     assert baton["next_first_cut"] == "Verify wheel contents."
-    assert baton["open_loops"] == ["Cut v2.1.0 tag"]
+    assert baton["open_loops"] == ["Cut v3.2.0 tag"]
     assert baton["resume_commands"][0]["resume_cmd"] == "pytest -q"
 
 
 def test_mcp_unknown_method_and_unknown_tool_errors(seeded_db: TacitDB) -> None:
     from tacit.mcp import server as mcp_server
 
-    unknown_method = mcp_server.handle_rpc_message(
-        {"jsonrpc": "2.0", "id": 99, "method": "does/not/exist"},
-        seeded_db,
-    )
-    assert unknown_method is not None
-    assert unknown_method["jsonrpc"] == "2.0"
-    assert unknown_method["id"] == 99
-    assert unknown_method["error"]["code"] == -32601
-    assert isinstance(unknown_method["error"].get("message"), str)
+    with pytest.raises(LookupError, match="Unknown tool"):
+        mcp_server.dispatch_tool("tacit_nonexistent_tool", {}, seeded_db, client_name="pytest")
 
-    unknown_tool = mcp_server.handle_rpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 100,
-            "method": "tools/call",
-            "params": {"name": "tacit_nonexistent_tool", "arguments": {}},
-        },
-        seeded_db,
-    )
-    assert unknown_tool is not None
-    assert unknown_tool["jsonrpc"] == "2.0"
-    assert unknown_tool["id"] == 100
-    assert unknown_tool["result"]["isError"] is True
-    err_payload = json.loads(unknown_tool["result"]["content"][0]["text"])
-    assert "unknown tool" in err_payload["error"].lower()
-
-    missing_ep = mcp_server.handle_rpc_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 101,
-            "method": "tools/call",
-            "params": {"name": "tacit_get_episode_context", "arguments": {"episode_id": "missing-id"}},
-        },
-        seeded_db,
-    )
-    assert missing_ep is not None
-    assert missing_ep["result"]["isError"] is True
+    with pytest.raises(LookupError):
+        mcp_server.dispatch_tool(
+            "tacit_get_episode_context",
+            {"episode_id": "missing-id"},
+            seeded_db,
+            client_name="pytest",
+        )
 
 
 def test_mcp_build_config_snippets(isolated_home: Path) -> None:

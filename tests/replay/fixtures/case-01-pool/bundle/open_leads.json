@@ -1,0 +1,18 @@
+[
+  {
+    "event_id": "ev-pool-c1",
+    "tier": "C",
+    "source": "agy",
+    "kind": "user_intent",
+    "occurred_at": "2026-12-20T17:18:00+08:00",
+    "project": "demo-api",
+    "title": "Follow up idle_in_transaction_session_timeout alerting in staging",
+    "excerpt": "Need to add a Prometheus alert for idle_in_transaction_session_timeout and validate graceful pool drain during rolling restart.",
+    "source_ref": "agy:session-demo-pool-02",
+    "time_basis": "turn",
+    "metadata": {
+      "unfinished": true
+    },
+    "curation": "normal"
+  }
+]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import threading
 import webbrowser
 from typing import Any
@@ -658,6 +659,623 @@ def log(
         f"[bold green]Logged[/bold green] [cyan]{ev_day}[/cyan] · "
         f"Tier [bold]{clean_tier}[/bold] · project=[cyan]{clean_project}[/cyan] · {clean_title}"
     )
+
+
+folio_app = typer.Typer(
+    name="folio",
+    help="Inspect and restore immutable folio revision history.",
+    add_completion=False,
+)
+replay_app = typer.Typer(
+    name="replay",
+    help="Run deterministic replay suites and capture day bundles.",
+    add_completion=False,
+)
+hooks_app = typer.Typer(
+    name="hooks",
+    help="Install, inspect, diagnose, and preview agent memory hooks.",
+    add_completion=False,
+)
+app.add_typer(folio_app, name="folio")
+app.add_typer(replay_app, name="replay")
+app.add_typer(hooks_app, name="hooks")
+
+
+def _load_day_digests(db: TacitDB | None, days: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    roots: dict[str, str] = {}
+    folios: dict[str, str] = {}
+    if db is None or not days:
+        return roots, folios
+    try:
+        with db._lock, db._conn() as conn:
+            for d in days:
+                b_row = conn.execute(
+                    """
+                    SELECT rev_id FROM bundle_revisions
+                    WHERE day = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (d,),
+                ).fetchone()
+                if b_row is not None and b_row["rev_id"]:
+                    roots[d] = str(b_row["rev_id"])
+                f_row = conn.execute(
+                    "SELECT head_rev FROM folios_v2 WHERE day = ?",
+                    (d,),
+                ).fetchone()
+                if f_row is not None and f_row["head_rev"]:
+                    folios[d] = str(f_row["head_rev"])
+    except Exception:
+        return {}, {}
+    return roots, folios
+
+
+def _print_verify_report(
+    db: TacitDB | None,
+    report: dict[str, Any],
+    *,
+    title: str = "Tacit Ledger Verification",
+) -> None:
+    day_items = list(report.get("days") or [])
+    day_names = [str(item.get("day") or "") for item in day_items if item.get("day")]
+    roots_by_day, folios_by_day = _load_day_digests(db, day_names)
+
+    root_err_codes = {
+        "day_root_mismatch",
+        "manifest_root_mismatch",
+        "chain_root_mismatch",
+        "bundle_missing",
+        "object_corrupt_or_missing",
+    }
+
+    table = Table(title=title, box=box.ROUNDED)
+    table.add_column("Day", style="bold")
+    table.add_column("State")
+    table.add_column("Root")
+    table.add_column("Folio")
+    table.add_column("Evidence")
+    table.add_column("Status")
+    table.add_column("Errors", overflow="fold")
+
+    for item in day_items:
+        d = str(item.get("day") or "")
+        state = str(item.get("state") or "untracked")
+        is_purged = bool(item.get("purged"))
+        day_errs = list(item.get("errors") or [])
+        day_warns = list(item.get("warnings") or [])
+        err_codes = {str(e.get("code") or "") for e in day_errs}
+        warn_codes = {str(w.get("code") or "") for w in day_warns}
+
+        raw_root = roots_by_day.get(d, "")
+        if is_purged:
+            root_cell = "[dim]purged[/dim]"
+        elif not raw_root:
+            root_cell = "[dim]—[/dim]"
+        else:
+            root_short = raw_root[:12]
+            if err_codes & root_err_codes:
+                root_cell = f"[red]{root_short}[/red]"
+            elif "legacy_unsealed_root" in warn_codes:
+                root_cell = f"[yellow]{root_short}[/yellow]"
+            else:
+                root_cell = root_short
+
+        raw_folio = folios_by_day.get(d, "")
+        if is_purged or not raw_folio:
+            folio_cell = "[dim]—[/dim]"
+        else:
+            folio_short = raw_folio[:12]
+            if any(c.startswith("folio_") for c in err_codes):
+                folio_cell = f"[red]{folio_short}[/red]"
+            elif "legacy_folio_rev" in warn_codes:
+                folio_cell = f"[yellow]{folio_short}[/yellow]"
+            else:
+                folio_cell = folio_short
+
+        ev_errs = sum(1 for e in day_errs if str(e.get("code") or "") == "unresolved_evidence_id")
+        if ev_errs > 0:
+            evidence_cell = f"[red]fail ({ev_errs})[/red]"
+        elif is_purged or not raw_folio:
+            evidence_cell = "[dim]—[/dim]"
+        else:
+            evidence_cell = "[green]ok[/green]"
+
+        if not item.get("ok"):
+            status_cell = "[red]fail[/red]"
+        elif is_purged:
+            status_cell = "[dim]purged[/dim]"
+        elif day_warns:
+            status_cell = "[yellow]warn[/yellow]"
+        else:
+            status_cell = "[green]ok[/green]"
+
+        if day_errs:
+            detail_cell = "; ".join(str(e.get("message") or e.get("code") or "") for e in day_errs)
+        elif day_warns:
+            detail_cell = "; ".join(f"warn: {w.get('message') or w.get('code') or ''}" for w in day_warns)
+        else:
+            detail_cell = "—"
+
+        table.add_row(d, state, root_cell, folio_cell, evidence_cell, status_cell, detail_cell)
+
+    if day_items:
+        console.print(table)
+    else:
+        console.print("[dim]No days to verify.[/dim]")
+
+    all_errors = list(report.get("errors") or [])
+    all_warnings = list(report.get("warnings") or [])
+    for err in all_errors:
+        if err.get("scope"):
+            console.print(
+                f"[bold red]{err.get('scope')}[/bold red] ({err.get('code', 'error')}): "
+                f"{err.get('message', '')}"
+            )
+    for warn in all_warnings:
+        if warn.get("scope"):
+            console.print(
+                f"[bold yellow]{warn.get('scope')}[/bold yellow] ({warn.get('code', 'warning')}): "
+                f"{warn.get('message', '')}"
+            )
+
+    overall = "[bold green]OK[/bold green]" if report.get("ok") else "[bold red]FAILED[/bold red]"
+    console.print(
+        f"Verification {overall} · checked [bold]{report.get('checked_days', 0)}[/bold] day(s) · "
+        f"errors [bold]{len(all_errors)}[/bold] · warnings [bold]{len(all_warnings)}[/bold]"
+    )
+
+
+@app.command()
+def verify(
+    day: str = typer.Option("", "--day", help="Verify only a specific YYYY-MM-DD day."),
+    verify_all: bool = typer.Option(False, "--all", help="Verify all recorded days."),
+    deep: bool = typer.Option(False, "--deep", help="Re-hash content-addressed objects in the store."),
+) -> None:
+    """Verify hash-chain integrity, day roots, folio HEADs, evidence IDs, signatures, and OTS proofs."""
+    from tacit.ledger.verify import verify_ledger
+
+    cfg = load_config()
+    db = TacitDB()
+    report = verify_ledger(
+        db,
+        day=day.strip() or None,
+        verify_all=verify_all,
+        deep=deep,
+        cfg=cfg.ledger,
+    )
+    _print_verify_report(db, report)
+    if not report.get("ok"):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def seal(
+    day: str = typer.Option("", "--day", help="Seal or amend only a specific YYYY-MM-DD day."),
+    reseal: bool = typer.Option(False, "--reseal", help="Amend already-sealed day(s) with a new revision."),
+) -> None:
+    """Seal eligible days into the verifiable ledger (or amend sealed days with --reseal)."""
+    from tacit.ledger.seal import seal_due_days
+
+    cfg = load_config()
+    db = TacitDB()
+    try:
+        results = seal_due_days(
+            db,
+            cfg=cfg.ledger,
+            target_day=day.strip() or None,
+            reseal=reseal,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if not results:
+        console.print("[dim]No days needed sealing or amending.[/dim]")
+        return
+
+    table = Table(title="Tacit Ledger Seal", box=box.ROUNDED)
+    table.add_column("Day", style="bold")
+    table.add_column("Op")
+    table.add_column("State")
+    table.add_column("Root")
+    table.add_column("Counts (A/B/C/filt)", justify="right")
+    table.add_column("Seq", justify="right")
+
+    for rec in results:
+        counts = rec.get("counts") or {}
+        counts_str = (
+            f"{counts.get('A', 0)}/{counts.get('B', 0)}/"
+            f"{counts.get('C', 0)}/{counts.get('filtered', 0)}"
+        )
+        entry = rec.get("ledger_entry")
+        seq_str = str(entry.get("seq")) if isinstance(entry, dict) and entry.get("seq") is not None else "—"
+        table.add_row(
+            str(rec.get("day") or ""),
+            str(rec.get("op") or ""),
+            str(rec.get("state") or ""),
+            str(rec.get("rev_id") or "")[:12],
+            counts_str,
+            seq_str,
+        )
+
+    console.print(table)
+    console.print(f"[bold green]Done:[/bold green] {len(results)} day(s) processed.")
+
+
+@app.command()
+def backup(
+    out: str = typer.Option(..., "--out", help="Destination path for the backup .tar.gz archive."),
+) -> None:
+    """Create a consistent snapshot backup archive of the Tacit home directory."""
+    from tacit.ledger.backup import create_backup
+
+    try:
+        res = create_backup(Path(out))
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]Backup failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    items = ", ".join(str(x) for x in (res.get("items") or [])) or "none"
+    console.print(
+        f"[bold green]Backup created:[/bold green] {res.get('path')} · "
+        f"{int(res.get('size_bytes') or 0):,} bytes · items=[cyan]{items}[/cyan]"
+    )
+
+
+@app.command()
+def restore(
+    archive: str = typer.Argument(..., help="Path to a Tacit backup .tar.gz archive."),
+) -> None:
+    """Safely restore a Tacit backup archive and verify the restored ledger."""
+    import tarfile
+
+    from tacit.ledger.backup import restore_backup
+
+    try:
+        res = restore_backup(Path(archive))
+    except (FileNotFoundError, ValueError, OSError, tarfile.TarError) as exc:
+        console.print(f"[bold red]Restore failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    restored_home = Path(str(res.get("tacit_home") or get_tacit_home()))
+    db_path = restored_home / "tacit.db"
+    db = TacitDB(db_path) if db_path.is_file() else None
+    verify_res = res.get("verify") if isinstance(res.get("verify"), dict) else {"ok": False, "errors": []}
+
+    console.print(
+        f"Restored [bold]{int(res.get('files_restored') or 0)}[/bold] file(s) into "
+        f"[cyan]{restored_home}[/cyan]."
+    )
+    _print_verify_report(db, verify_res, title="Restored Ledger Verification")
+    if not res.get("ok"):
+        raise typer.Exit(code=1)
+
+
+@folio_app.command("history")
+def folio_history(
+    day: str = typer.Argument(..., help="Day (YYYY-MM-DD) whose folio revisions to list."),
+) -> None:
+    """Print recorded immutable folio revisions for a day."""
+    from tacit.ledger.seal import get_folio_revisions
+
+    db = TacitDB()
+    revs = get_folio_revisions(db, day)
+    if not revs:
+        console.print(f"[dim]No folio revisions found for {day}.[/dim]")
+        return
+
+    table = Table(title=f"Folio Revision History — {day}", box=box.ROUNDED)
+    table.add_column("Rev", style="bold")
+    table.add_column("Op")
+    table.add_column("Author")
+    table.add_column("Coverage", justify="right")
+    table.add_column("Created At")
+
+    for r in revs:
+        rev_short = str(r.get("rev_id") or "")[:12]
+        if r.get("is_head"):
+            rev_cell = f"[green]{rev_short}[/green] [dim](HEAD)[/dim]"
+        else:
+            rev_cell = rev_short
+        author_kind = str(r.get("author_kind") or "")
+        author_detail = str(r.get("author_detail") or "")
+        author_cell = f"{author_kind}:{author_detail}" if author_detail else (author_kind or "—")
+        ev = r.get("evidence") if isinstance(r.get("evidence"), dict) else {}
+        cov = ev.get("coverage")
+        cov_cell = f"{float(cov):.2f}" if isinstance(cov, (int, float)) and not isinstance(cov, bool) else "—"
+        table.add_row(rev_cell, str(r.get("op") or ""), author_cell, cov_cell, str(r.get("created_at") or ""))
+
+    console.print(table)
+
+
+@folio_app.command("restore")
+def folio_restore(
+    day: str = typer.Argument(..., help="Day (YYYY-MM-DD) to restore."),
+    rev: str = typer.Argument(..., help="Target revision ID (full SHA-256 or unique prefix)."),
+) -> None:
+    """Restore a historical folio revision as the new HEAD."""
+    from tacit.ledger.seal import get_folio_revisions, restore_folio_revision
+
+    cfg = load_config()
+    db = TacitDB()
+    target_rev = rev.strip().lower()
+    if len(target_rev) < 64:
+        matches = [
+            str(r.get("rev_id") or "")
+            for r in get_folio_revisions(db, day)
+            if str(r.get("rev_id") or "").lower().startswith(target_rev)
+        ]
+        if len(matches) == 1:
+            target_rev = matches[0]
+        elif len(matches) > 1:
+            console.print(
+                f"[bold red]Error:[/bold red] Ambiguous revision prefix '{rev}' matched {len(matches)} revisions."
+            )
+            raise typer.Exit(code=1)
+
+    try:
+        res = restore_folio_revision(db, day, target_rev, cfg=cfg.ledger)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Restored[/bold green] [cyan]{res.get('day')}[/cyan] · "
+        f"from [dim]{str(res.get('restored_from') or '')[:12]}[/dim] → "
+        f"HEAD [bold]{str(res.get('rev_id') or '')[:12]}[/bold]"
+    )
+
+
+@replay_app.command("run")
+def replay_run(
+    live: bool = typer.Option(False, "--live", help="Invoke the configured live LLM instead of cassettes."),
+    record: bool = typer.Option(False, "--record", help="Record live LLM responses into cassettes."),
+    case: str = typer.Option("", "--case", help="Filter replay cases by name substring."),
+) -> None:
+    """Run the deterministic replay regression suite and print a score table."""
+    from tacit.replay.runner import run_replay_suite
+
+    mode = "live" if live else "recorded"
+    if record and not live:
+        console.print("[yellow]Note:[/yellow] --record only writes cassettes when --live is enabled.")
+
+    report = run_replay_suite(mode=mode, record=record, case_filter=case)
+
+    table = Table(title=f"Tacit Replay Suite ({report.mode})", box=box.ROUNDED)
+    table.add_column("Case", style="bold")
+    table.add_column("Status")
+    table.add_column("Schema", justify="center")
+    table.add_column("Coverage", justify="right")
+    table.add_column("Invalid", justify="right")
+    table.add_column("Slop", justify="right")
+    table.add_column("Mentions", justify="right")
+    table.add_column("Notes", overflow="fold")
+
+    for res in report.results:
+        if res.status == "pass":
+            st_cell = "[green]pass[/green]"
+        elif res.status == "miss":
+            st_cell = "[yellow]miss[/yellow]"
+        else:
+            st_cell = f"[red]{res.status}[/red]"
+        schema_cell = "[green]ok[/green]" if res.schema_ok else "[red]fail[/red]"
+        slop_count = len(res.slop_terms) + len(res.banned_terms)
+        notes = res.message if res.status != "pass" else (f"recorded: {Path(res.recorded_to).name}" if res.recorded_to else "ok")
+        table.add_row(
+            res.case,
+            st_cell,
+            schema_cell,
+            f"{res.coverage:.2f}",
+            str(res.invalid_evidence),
+            str(slop_count),
+            f"{res.must_mention_hit_rate:.2f}",
+            notes,
+        )
+
+    console.print(table)
+    for reg in report.regressions:
+        console.print(f"[bold red]Regression:[/bold red] {reg}")
+
+    overall = "[bold green]PASS[/bold green]" if report.ok else "[bold red]FAIL[/bold red]"
+    console.print(
+        f"Replay {overall} · total={report.total} passed=[green]{report.passed}[/green] "
+        f"failed=[red]{report.failed}[/red] missed=[yellow]{report.missed}[/yellow] "
+        f"errors=[red]{report.errors}[/red] avg_coverage={report.avg_coverage:.2f}"
+    )
+    if not report.ok:
+        raise typer.Exit(code=1)
+
+
+@replay_app.command("capture")
+def replay_capture(
+    day: str = typer.Option(..., "--day", help="Day (YYYY-MM-DD) to capture from local bundles."),
+    name: str = typer.Option("", "--name", help="Optional replay case directory name."),
+) -> None:
+    """Capture a day bundle into ~/.tacit/replay/ as a private replay case."""
+    from tacit.replay.capture import capture_day_case
+
+    try:
+        case_dir = capture_day_case(day, case_name=name)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[bold green]Captured[/bold green] replay case for [cyan]{day}[/cyan] → {case_dir}")
+
+
+@hooks_app.command("install")
+def hooks_install_cmd(
+    agent: str = typer.Option("claude", "--agent", help="Target agent: claude, codex, or all."),
+    events: str = typer.Option("session,prompt", "--events", help="Comma-separated events (e.g. session,prompt)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview hook configuration without writing files."),
+) -> None:
+    """Idempotently install tacit-hook entries for Claude Code and/or Codex."""
+    import json
+
+    from tacit.hooks.installer import install_hooks
+
+    events_list = [e.strip() for e in events.split(",") if e.strip()]
+    try:
+        res = install_hooks(agent=agent, events=events_list, dry_run=dry_run)
+    except (ValueError, RuntimeError) as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    title = "Tacit Hooks Install (Dry Run)" if dry_run else "Tacit Hooks Install"
+    table = Table(title=title, box=box.ROUNDED)
+    table.add_column("Agent", style="bold")
+    table.add_column("Action")
+    table.add_column("Events")
+    table.add_column("Path", overflow="fold")
+    table.add_column("Backup", overflow="fold")
+
+    targets = res.get("targets") or {}
+    for target_name, info in targets.items():
+        action = "preview" if dry_run else ("written" if info.get("written") else "skipped")
+        ev_str = ", ".join(str(e) for e in (info.get("events") or [])) or "—"
+        table.add_row(
+            str(target_name),
+            action,
+            ev_str,
+            str(info.get("path") or ""),
+            str(info.get("backup_path") or "—"),
+        )
+
+    console.print(table)
+    if dry_run:
+        for target_name, info in targets.items():
+            preview_json = json.dumps(info.get("preview") or {}, ensure_ascii=False, indent=2)
+            console.print(Panel(preview_json, title=f"{target_name} preview", border_style="cyan"))
+
+
+@hooks_app.command("uninstall")
+def hooks_uninstall_cmd(
+    agent: str = typer.Option("all", "--agent", help="Target agent: claude, codex, or all."),
+) -> None:
+    """Remove tacit-hook entries from Claude Code and/or Codex configs."""
+    from tacit.hooks.installer import uninstall_hooks
+
+    try:
+        res = uninstall_hooks(agent=agent)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="Tacit Hooks Uninstall", box=box.ROUNDED)
+    table.add_column("Agent", style="bold")
+    table.add_column("Existed")
+    table.add_column("Removed", justify="right")
+    table.add_column("Path", overflow="fold")
+    table.add_column("Backup / Error", overflow="fold")
+
+    for target_name, info in (res.get("targets") or {}).items():
+        note = str(info.get("error") or info.get("backup_path") or "—")
+        table.add_row(
+            str(target_name),
+            "yes" if info.get("existed") else "no",
+            str(info.get("removed_count") or 0),
+            str(info.get("path") or ""),
+            note,
+        )
+    console.print(table)
+
+
+@hooks_app.command("status")
+def hooks_status_cmd() -> None:
+    """Show hook installation status, kill-switch flags, 24h injections, and p95 latency."""
+    from tacit.hooks.installer import hooks_status
+
+    db = TacitDB()
+    info = hooks_status(db=db)
+
+    summary = Table(title="Tacit Hooks Status", box=box.ROUNDED, show_header=False)
+    summary.add_column("Key", style="bold cyan")
+    summary.add_column("Value")
+    summary.add_row("Enabled", "[green]yes[/green]" if info.get("enabled") else "[yellow]no[/yellow]")
+    summary.add_row("Config Enabled", "yes" if info.get("config_enabled") else "no")
+    summary.add_row("Collection Paused", "yes" if info.get("collection_paused") else "no")
+    summary.add_row("Disabled File", "yes" if info.get("disabled_file") else "no")
+    summary.add_row("PreTool Guard", "yes" if info.get("pretool_guard") else "no")
+    summary.add_row("Min Score", f"{float(info.get('min_score') or 0.0):.2f}")
+    excluded = ", ".join(str(p) for p in (info.get("excluded_projects") or [])) or "—"
+    summary.add_row("Excluded Projects", excluded)
+    summary.add_row("Injections (24h)", str(info.get("injections_24h", 0)))
+    summary.add_row("p95 Latency", f"{int(info.get('p95_latency_ms', 0))} ms")
+    summary.add_row("Pending Log Lines", str(info.get("pending_log_lines", 0)))
+    summary.add_row("Hook Binary", str(info.get("hook_binary") or "not found"))
+    summary.add_row("Ephemeral uvx", "[yellow]yes[/yellow]" if info.get("ephemeral_uvx") else "no")
+    console.print(summary)
+
+    agent_table = Table(title="Installed Hook Agents", box=box.ROUNDED)
+    agent_table.add_column("Agent", style="bold")
+    agent_table.add_column("Installed")
+    agent_table.add_column("Events")
+    agent_table.add_column("Path", overflow="fold")
+    agent_table.add_column("Notes", overflow="fold")
+
+    for name, data in (info.get("agents") or {}).items():
+        installed = "[green]yes[/green]" if data.get("installed") else "[dim]no[/dim]"
+        ev_str = ", ".join(str(e) for e in (data.get("events") or [])) or "—"
+        note = str(data.get("error") or "") or ("—" if data.get("existed") else "missing file")
+        agent_table.add_row(str(name), installed, ev_str, str(data.get("path") or ""), note)
+    console.print(agent_table)
+
+
+@hooks_app.command("doctor")
+def hooks_doctor_cmd() -> None:
+    """Run sample payloads for all 3 hook events and verify output validity and latency."""
+    from tacit.hooks.installer import hooks_doctor
+
+    report = hooks_doctor()
+    table = Table(title="Tacit Hooks Doctor", box=box.ROUNDED)
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Detail", overflow="fold")
+
+    for item in report.get("checks") or []:
+        st = str(item.get("status") or "unknown")
+        color = "green" if st == "ok" else "red"
+        table.add_row(str(item.get("name") or ""), f"[{color}]{st}[/{color}]", str(item.get("detail") or ""))
+
+    console.print(table)
+    overall = "[bold green]OK[/bold green]" if report.get("ok") else "[bold red]FAILED[/bold red]"
+    console.print(
+        f"Hooks doctor {overall} · home=[cyan]{report.get('home')}[/cyan] · "
+        f"db={'yes' if report.get('db_exists') else 'no'} · "
+        f"binary={report.get('hook_binary') or 'not found'}"
+    )
+    if not report.get("ok"):
+        raise typer.Exit(code=1)
+
+
+@hooks_app.command("preview")
+def hooks_preview_cmd(
+    project: str = typer.Option("", "--project", help="Project name or directory path."),
+    event: str = typer.Option("session-start", "--event", help="Hook event: session-start, prompt, or pretool."),
+    prompt: str = typer.Option("", "--prompt", help="Prompt text (or Bash command for pretool)."),
+) -> None:
+    """Dry-run preview of the exact <tacit-memory> injection without mutating session state."""
+    from tacit.hooks.installer import preview_injection
+
+    clean_event = (event or "session-start").strip().lower()
+    if clean_event not in {"session-start", "prompt", "pretool"}:
+        console.print(
+            f"[bold red]Error:[/bold red] Invalid event '{event}'. Choose session-start, prompt, or pretool."
+        )
+        raise typer.Exit(code=1)
+
+    res = preview_injection(project=project, event=clean_event, prompt=prompt)
+    matched = bool(res.get("matched"))
+    header = (
+        f"event={clean_event} · project={project or '(none)'} · "
+        f"matched={'yes' if matched else 'no'} · "
+        f"items={len(res.get('item_ids') or [])} · "
+        f"chars={int(res.get('chars') or 0)} · "
+        f"latency={int(res.get('latency_ms') or 0)}ms"
+    )
+    body = str(res.get("context") or "") or "[dim]No memory injection matched for this input.[/dim]"
+    console.print(Panel(body, title=f"Hook Preview ({header})", border_style="green" if matched else "dim"))
 
 
 if __name__ == "__main__":

@@ -99,7 +99,7 @@ def test_clean_room_repo_hygiene_gate() -> None:
 
 
 def test_generic_defaults_and_version() -> None:
-    assert __version__ == "2.1.0"
+    assert __version__ == "3.2.0"
     assert DEFAULT_PROJECT_ROOTS == []
     assert DEFAULT_EXCLUDED_AGY_SESSIONS == []
     assert DEFAULT_EXCLUDED_CODEX_THREADS == []
@@ -228,7 +228,7 @@ def test_packaged_web_dist_serving_and_cached_crystallize(tmp_path: Path, monkey
     assert "text/html" in root_resp.headers.get("content-type", "")
 
     health = client.get("/api/v1/health").json()
-    assert health["version"] == "2.1.0"
+    assert health["version"] == __version__
 
     cached_resp = client.get("/api/v2/crystallize?days=8")
     assert cached_resp.status_code == 200

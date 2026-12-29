@@ -5,9 +5,12 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 from tacit.core.schemas import ProposalCard, TasteRule, TasteRuleKind
+
+if TYPE_CHECKING:
+    from tacit.core.db import TacitDB
 
 _VALID_KINDS: set[str] = {"accept_pattern", "dismiss_rule", "tone_preference", "hard_ban"}
 _DEFAULT_WEIGHTS: dict[TasteRuleKind, float] = {
@@ -16,6 +19,9 @@ _DEFAULT_WEIGHTS: dict[TasteRuleKind, float] = {
     "tone_preference": 1.2,
     "accept_pattern": 1.0,
 }
+_DECAY_HALF_LIFE_DAYS = 90.0
+_MIN_PERSISTED_WEIGHT = 0.1
+_MAX_PERSISTED_WEIGHT = 5.0
 
 _SECTION_LABELS: list[tuple[TasteRuleKind, str]] = [
     ("hard_ban", "HARD BANS（绝对禁令：命中即重罚或拦截）"),
@@ -221,3 +227,129 @@ def evaluate_taste_penalties(rules: list[TasteRule], text: str) -> tuple[float, 
             hits.append(f"[{rule.kind}] 命中 {', '.join(unique_terms)} ({rule.rule_text[:60]})")
 
     return round(min(5.0, total_penalty), 2), hits
+
+
+def default_weight(kind: str) -> float:
+    """Return the baseline weight for a taste rule kind."""
+    return _DEFAULT_WEIGHTS.get(cast(TasteRuleKind, kind), 1.0)
+
+
+def _parse_iso_datetime(value: str) -> datetime | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(raw[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_decayed_weight(
+    kind: str,
+    accept_count: int,
+    dismiss_count: int,
+    created_at: str,
+    now: datetime | None = None,
+) -> float:
+    """Compute alpha/beta count-decayed taste rule weight with a 90-day half-life.
+
+    Formula: ``default_weight(kind) * (alpha / (alpha + beta)) * (0.5 ** (age_days / 90.0))``
+    where ``alpha = max(0, accept_count)`` and ``beta = max(0, dismiss_count)``.
+    """
+    base = default_weight(kind)
+    alpha = max(0.0, float(accept_count or 0))
+    beta = max(0.0, float(dismiss_count or 0))
+    total = alpha + beta
+    ratio = (alpha / total) if total > 0.0 else 0.5
+
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+
+    created_dt = _parse_iso_datetime(created_at)
+    age_days = max(0.0, (ref_now - created_dt).total_seconds() / 86400.0) if created_dt else 0.0
+    decay = 0.5 ** (age_days / _DECAY_HALF_LIFE_DAYS)
+    return round(base * ratio * decay, 4)
+
+
+def record_taste_feedback(
+    db: TacitDB,
+    rule_id: str,
+    accepted: bool,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Increment accept_count or dismiss_count for a taste rule and recompute its decayed weight."""
+    clean_id = (rule_id or "").strip()
+    if not clean_id:
+        return None
+
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+    updated_at = ref_now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    with db._lock, db._conn() as conn:
+        row = conn.execute(
+            """
+            SELECT rule_id, kind, rule_text, source_proposal_id, weight, active,
+                   created_at, accept_count, dismiss_count, updated_at
+            FROM taste_rules
+            WHERE rule_id = ?
+            """,
+            (clean_id,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        accept_count = int(row["accept_count"] if row["accept_count"] is not None else 1)
+        dismiss_count = int(row["dismiss_count"] if row["dismiss_count"] is not None else 1)
+        if accepted:
+            accept_count += 1
+        else:
+            dismiss_count += 1
+
+        raw_weight = compute_decayed_weight(
+            str(row["kind"]),
+            accept_count,
+            dismiss_count,
+            str(row["created_at"]),
+            now=ref_now,
+        )
+        # Keep stored weight inside TasteRule schema bounds [0.1, 5.0].
+        persisted_weight = round(
+            max(_MIN_PERSISTED_WEIGHT, min(_MAX_PERSISTED_WEIGHT, raw_weight)),
+            4,
+        )
+        conn.execute(
+            """
+            UPDATE taste_rules
+            SET accept_count = ?, dismiss_count = ?, weight = ?, updated_at = ?
+            WHERE rule_id = ?
+            """,
+            (accept_count, dismiss_count, persisted_weight, updated_at, clean_id),
+        )
+
+    return {
+        "rule_id": str(row["rule_id"]),
+        "kind": str(row["kind"]),
+        "rule_text": str(row["rule_text"]),
+        "source_proposal_id": str(row["source_proposal_id"]),
+        "weight": persisted_weight,
+        "decayed_weight": raw_weight,
+        "active": bool(row["active"]),
+        "created_at": str(row["created_at"]),
+        "accept_count": accept_count,
+        "dismiss_count": dismiss_count,
+        "updated_at": updated_at,
+    }

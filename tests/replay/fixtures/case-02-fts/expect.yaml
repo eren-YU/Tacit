@@ -1,0 +1,22 @@
+case: case-02-fts
+description: demo-notes enabling SQLite FTS5 trigram tokenizer for CJK substring search
+editorial_style: press
+min_evidence_coverage: 1.0
+max_invalid_evidence: 0
+max_headline_length: 40
+max_tile_title_length: 14
+min_tiles: 1
+max_tiles: 4
+min_must_mention_hit_rate: 1.0
+must_mention:
+  - FTS5
+  - trigram
+  - d4e5f6a
+  - 4.2ms
+banned_terms_extra:
+  - 完美无缺
+knowledge:
+  must_extract:
+    - tokenize='trigram'
+  must_not_extract:
+    - jieba

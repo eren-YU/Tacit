@@ -352,8 +352,11 @@ class TacitDB:
         )
 
     def init_schema(self) -> None:
+        from tacit.core.migrations import run_migrations
+
         with self._lock, self._conn() as conn:
             conn.executescript(SCHEMA_SQL)
+            run_migrations(self.path, conn)
             missing_rows = conn.execute(
                 """
                 SELECT day, folio_json FROM folios_v2
@@ -586,23 +589,26 @@ class TacitDB:
                     )
                 )
 
-            # Events via FTS5 (fallback to LIKE if query syntax triggers FTS parse error)
+            # Events via trigram FTS5 (tokens < 3 chars fall back to LIKE for CJK 2-char queries)
             ev_limit = max(10, limit - len(hits))
-            try:
-                fts_query = " ".join(f'"{tok}"' for tok in clean.replace('"', " ").split() if tok)
-                ev_rows = conn.execute(
-                    """
-                    SELECT e.event_id, e.title, e.source, e.day, e.project, e.occurred_at, e.excerpt,
-                           bm25(trace_events_fts) AS rank
-                    FROM trace_events_fts f
-                    JOIN trace_events e ON e.event_id = f.event_id
-                    WHERE trace_events_fts MATCH ?
-                    ORDER BY rank LIMIT ?
-                    """,
-                    (fts_query, ev_limit),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                ev_rows = []
+            tokens = [tok for tok in clean.replace('"', " ").split() if tok]
+            ev_rows = []
+            if tokens and all(len(tok) >= 3 for tok in tokens):
+                try:
+                    fts_query = " ".join(f'"{tok}"' for tok in tokens)
+                    ev_rows = conn.execute(
+                        """
+                        SELECT e.event_id, e.title, e.source, e.day, e.project, e.occurred_at, e.excerpt,
+                               bm25(trace_events_fts) AS rank
+                        FROM trace_events_fts f
+                        JOIN trace_events e ON e.event_id = f.event_id
+                        WHERE trace_events_fts MATCH ?
+                        ORDER BY rank LIMIT ?
+                        """,
+                        (fts_query, ev_limit),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    ev_rows = []
             if not ev_rows:
                 ev_rows = conn.execute(
                     """
@@ -1139,8 +1145,14 @@ class TacitDB:
         with self._lock, self._conn() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO folios_v2 (day, bundle_sha256, model, provider, folio_json, compiled_at)
+                INSERT INTO folios_v2 (day, bundle_sha256, model, provider, folio_json, compiled_at)
                 VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    bundle_sha256 = excluded.bundle_sha256,
+                    model = excluded.model,
+                    provider = excluded.provider,
+                    folio_json = excluded.folio_json,
+                    compiled_at = excluded.compiled_at
                 """,
                 (day, bundle_sha256, model, provider, _dumps(folio), compiled_at),
             )
@@ -1169,7 +1181,7 @@ class TacitDB:
             params.append(end_day)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            f"SELECT day, bundle_sha256, model, provider, folio_json, compiled_at "
+            f"SELECT day, bundle_sha256, model, provider, folio_json, compiled_at, head_rev "
             f"FROM folios_v2 {where} ORDER BY day DESC LIMIT ?"
         )
         params.append(limit)
@@ -1184,13 +1196,18 @@ class TacitDB:
                 data.setdefault("compiledModel", r["model"])
                 data.setdefault("compiledProvider", r["provider"])
                 data.setdefault("compiledAt", r["compiled_at"])
+                head_rev = str(r["head_rev"] or "")
+                if head_rev:
+                    data["headRev"] = head_rev
+                else:
+                    data.setdefault("headRev", "")
                 out.append(data)
         return out
 
     def get_folio_v2(self, day: str) -> dict[str, Any] | None:
         with self._lock, self._conn() as conn:
             row = conn.execute(
-                "SELECT day, bundle_sha256, model, provider, folio_json, compiled_at FROM folios_v2 WHERE day = ?",
+                "SELECT day, bundle_sha256, model, provider, folio_json, compiled_at, head_rev FROM folios_v2 WHERE day = ?",
                 (day,),
             ).fetchone()
         if not row:
@@ -1202,6 +1219,11 @@ class TacitDB:
             data.setdefault("compiledModel", row["model"])
             data.setdefault("compiledProvider", row["provider"])
             data.setdefault("compiledAt", row["compiled_at"])
+            head_rev = str(row["head_rev"] or "")
+            if head_rev:
+                data["headRev"] = head_rev
+            else:
+                data.setdefault("headRev", "")
             return data
         return None
 
@@ -1227,8 +1249,8 @@ class TacitDB:
         with self._lock, self._conn() as conn:
             if clean_q:
                 tokens = [tok for tok in clean_q.replace('"', " ").split() if tok]
-                if tokens:
-                    fts_query = " ".join(f'"{tok}"*' for tok in tokens)
+                if tokens and all(len(tok) >= 3 for tok in tokens):
+                    fts_query = " ".join(f'"{tok}"' for tok in tokens)
                     try:
                         if clean_month:
                             fts_rows = conn.execute(
@@ -1445,10 +1467,10 @@ class TacitDB:
 
     def _resolve_v2_storage_dirs(self) -> tuple[Path, Path]:
         tacit_home = get_tacit_home()
-        default_real_home = Path("~/.tacit").expanduser().resolve()
-        if self.path.parent == tacit_home or ("TACIT_HOME" in os.environ and tacit_home != default_real_home):
+        if self.path.expanduser().resolve().parent == tacit_home:
             return get_bundles_dir(), get_folios_dir()
-        return self.path.parent / "bundles", self.path.parent / "folios"
+        db_parent = self.path.expanduser().resolve().parent
+        return db_parent / "bundles", db_parent / "folios"
 
     def _purge_v2_disk_artifacts(self, start_day: str, end_day: str) -> int:
         if not (_DAY_RE.match(start_day) and _DAY_RE.match(end_day)):
@@ -1471,9 +1493,29 @@ class TacitDB:
         return files_deleted
 
     def incinerate_days_v2(self, start_day: str, end_day: str) -> dict[str, int]:
-        """Permanently purge SQLite records and disk bundles/folios in [start_day, end_day]."""
+        """Permanently purge SQLite records, ledger objects/tombstones, and disk bundles/folios in [start_day, end_day]."""
         s_day = start_day.strip()[:10]
         e_day = end_day.strip()[:10]
+        purged_days_count = 0
+        objects_deleted = 0
+
+        if _DAY_RE.match(s_day) and _DAY_RE.match(e_day):
+            from tacit.ledger.chain import LedgerChain
+            from tacit.ledger.objects import ObjectStore
+            from tacit.ledger.seal import purge_day_objects_and_tombstone
+
+            bundles_root, _folios_root = self._resolve_v2_storage_dirs()
+            storage_parent = bundles_root.parent
+            purge_res = purge_day_objects_and_tombstone(
+                self,
+                s_day,
+                e_day,
+                objects=ObjectStore(storage_parent / "objects"),
+                chain=LedgerChain(storage_parent / "ledger"),
+            )
+            purged_days_count = len(purge_res.get("days") or [])
+            objects_deleted = int(purge_res.get("objects_deleted") or 0)
+
         with self._lock, self._conn() as conn:
             ev_ids = [
                 r["event_id"]
@@ -1529,6 +1571,71 @@ class TacitDB:
                 "DELETE FROM daily_todos WHERE day >= ? AND day <= ?",
                 (s_day, e_day),
             )
+
+            # Safely remove knowledge items tied exclusively to purged days.
+            k_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_items'"
+            ).fetchone()
+            if k_table is not None:
+                lo_day, hi_day = (s_day, e_day) if s_day <= e_day else (e_day, s_day)
+                k_rows = conn.execute(
+                    """
+                    SELECT item_id, valid_from, origin_ref, stats_json
+                    FROM knowledge_items
+                    WHERE (valid_from >= ? AND valid_from <= ?)
+                       OR origin_ref LIKE 'folio:%'
+                    """,
+                    (lo_day, hi_day),
+                ).fetchall()
+                purge_k_ids: list[str] = []
+                for kr in k_rows:
+                    origin_ref = str(kr["origin_ref"] or "")
+                    valid_from = str(kr["valid_from"] or "")[:10]
+                    stats = _loads(kr["stats_json"], {})
+                    raw_refs = stats.get("origin_refs") if isinstance(stats, dict) else None
+                    all_refs = [origin_ref] if origin_ref else []
+                    if isinstance(raw_refs, list):
+                        all_refs.extend(str(ref) for ref in raw_refs if ref)
+
+                    ref_days: list[str] = []
+                    non_day_refs = False
+                    for ref in all_refs:
+                        if ref.startswith("folio:"):
+                            parts = ref.split(":", 2)
+                            if len(parts) >= 2 and _DAY_RE.match(parts[1]):
+                                ref_days.append(parts[1])
+                                continue
+                        non_day_refs = True
+
+                    if ref_days:
+                        if not non_day_refs and all(lo_day <= d <= hi_day for d in ref_days):
+                            purge_k_ids.append(str(kr["item_id"]))
+                    elif not origin_ref.startswith("folio:") and (lo_day <= valid_from <= hi_day):
+                        purge_k_ids.append(str(kr["item_id"]))
+
+                for i in range(0, len(purge_k_ids), 400):
+                    chunk = purge_k_ids[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"DELETE FROM knowledge_fts WHERE item_id IN ({placeholders})", chunk
+                    )
+                    conn.execute(
+                        f"DELETE FROM knowledge_log WHERE item_id IN ({placeholders})", chunk
+                    )
+                    conn.execute(
+                        f"DELETE FROM knowledge_items WHERE item_id IN ({placeholders})", chunk
+                    )
+
+            inj_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='injection_log'"
+            ).fetchone()
+            if inj_table is not None:
+                lo_day, hi_day = (s_day, e_day) if s_day <= e_day else (e_day, s_day)
+                conn.execute(
+                    "DELETE FROM injection_log WHERE substr(at, 1, 10) >= ? AND substr(at, 1, 10) <= ?",
+                    (lo_day, hi_day),
+                )
+
             files_deleted = self._purge_v2_disk_artifacts(s_day, e_day)
             return {
                 "events_deleted": int(ev_del),
@@ -1536,6 +1643,8 @@ class TacitDB:
                 "folios_deleted": int(folios_del),
                 "bundles_deleted": int(bundles_del),
                 "files_deleted": int(files_deleted),
+                "purged_days": int(purged_days_count),
+                "objects_deleted": int(objects_deleted),
             }
 
     def incinerate_window(self, start_at: str, end_at: str) -> dict[str, int]:
@@ -1785,3 +1894,169 @@ class TacitDB:
         with self._lock, self._conn() as conn:
             cur = conn.execute("DELETE FROM daily_todos WHERE todo_id = ?", (clean_id,))
             return cur.rowcount > 0
+
+    # ── v3.2 Ledger, Injection Log & Shipped Skills Helpers ───────────────────
+
+    def get_bundle_revisions(self, day: str) -> list[dict[str, Any]]:
+        """Return bundle revisions for ``day`` ordered newest-first."""
+        clean_day = (day or "").strip()[:10]
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT rev_id, day, parent_rev, op, state, counts_json, diff_json, created_at
+                FROM bundle_revisions
+                WHERE day = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (clean_day,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "rev_id": str(r["rev_id"]),
+                    "day": str(r["day"]),
+                    "parent_rev": str(r["parent_rev"]),
+                    "op": str(r["op"]),
+                    "state": str(r["state"]),
+                    "counts": _loads(r["counts_json"], {}),
+                    "diff": _loads(r["diff_json"], {}),
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return out
+
+    def get_latest_bundle_revision(self, day: str) -> dict[str, Any] | None:
+        """Return the newest bundle revision for ``day``, or ``None`` if absent."""
+        revs = self.get_bundle_revisions(day)
+        return revs[0] if revs else None
+
+    def get_event_digests(self, rev_id: str) -> list[dict[str, str]]:
+        """Return recorded ``event_digests`` entries for a bundle revision ID."""
+        clean_rev = (rev_id or "").strip()
+        if not clean_rev:
+            return []
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT rev_id, event_id, tier, digest
+                FROM event_digests
+                WHERE rev_id = ?
+                ORDER BY tier ASC, event_id ASC
+                """,
+                (clean_rev,),
+            ).fetchall()
+        return [
+            {
+                "rev_id": str(r["rev_id"]),
+                "event_id": str(r["event_id"]),
+                "tier": str(r["tier"]),
+                "digest": str(r["digest"]),
+            }
+            for r in rows
+        ]
+
+    def get_folio_revisions_rows(self, day: str) -> list[dict[str, Any]]:
+        """Return ``folio_revisions`` rows for ``day`` ordered newest-first."""
+        clean_day = (day or "").strip()[:10]
+        with self._lock, self._conn() as conn:
+            head_row = conn.execute(
+                "SELECT head_rev FROM folios_v2 WHERE day = ?",
+                (clean_day,),
+            ).fetchone()
+            head_rev = str(head_row["head_rev"] or "") if head_row is not None else ""
+            rows = conn.execute(
+                """
+                SELECT rev_id, day, parent_rev, op, author_kind, author_detail,
+                       day_root, prompt_digest, evidence_json, created_at
+                FROM folio_revisions
+                WHERE day = ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (clean_day,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rev_id = str(r["rev_id"])
+            out.append(
+                {
+                    "rev_id": rev_id,
+                    "day": str(r["day"]),
+                    "parent_rev": str(r["parent_rev"]),
+                    "op": str(r["op"]),
+                    "author_kind": str(r["author_kind"]),
+                    "author_detail": str(r["author_detail"]),
+                    "day_root": str(r["day_root"]),
+                    "prompt_digest": str(r["prompt_digest"]),
+                    "evidence": _loads(r["evidence_json"], {}),
+                    "created_at": str(r["created_at"]),
+                    "is_head": rev_id == head_rev,
+                }
+            )
+        return out
+
+    def list_injection_logs(self, day: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        """List hook injection audit rows, optionally filtered to a single ``YYYY-MM-DD`` day."""
+        clean_day = (day or "").strip()[:10]
+        cap = max(1, min(1000, int(limit or 200)))
+        with self._lock, self._conn() as conn:
+            if clean_day:
+                rows = conn.execute(
+                    """
+                    SELECT id, at, agent, session_id, event, project, item_ids,
+                           chars, latency_ms, decision, feedback_json
+                    FROM injection_log
+                    WHERE substr(at, 1, 10) = ?
+                    ORDER BY at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (clean_day, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, at, agent, session_id, event, project, item_ids,
+                           chars, latency_ms, decision, feedback_json
+                    FROM injection_log
+                    ORDER BY at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "at": str(r["at"]),
+                "agent": str(r["agent"]),
+                "session_id": str(r["session_id"]),
+                "event": str(r["event"]),
+                "project": str(r["project"]),
+                "item_ids": _loads(r["item_ids"], []),
+                "chars": int(r["chars"]),
+                "latency_ms": int(r["latency_ms"]),
+                "decision": str(r["decision"]),
+                "feedback": _loads(r["feedback_json"], {}),
+            }
+            for r in rows
+        ]
+
+    def list_shipped_skills(self) -> list[dict[str, Any]]:
+        """List shipped skill artifacts ordered most-recent first."""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT slug, proposal_id, paths_json, content_digest, shipped_at
+                FROM shipped_skills
+                ORDER BY shipped_at DESC, slug ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "slug": str(r["slug"]),
+                "proposal_id": str(r["proposal_id"]),
+                "paths": _loads(r["paths_json"], []),
+                "content_digest": str(r["content_digest"]),
+                "shipped_at": str(r["shipped_at"]),
+            }
+            for r in rows
+        ]

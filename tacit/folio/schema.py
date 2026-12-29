@@ -79,6 +79,7 @@ class FolioTileV2(BaseModel):
 
 
 class FolioDayV2(BaseModel):
+    schemaVersion: int = 2
     id: str  # YYYY-MM-DD
     shortDate: str = ""
     displayDate: str = ""
@@ -98,6 +99,9 @@ class FolioDayV2(BaseModel):
     compiledModel: str = ""
     compiledProvider: str = ""
     compiledAt: str = ""
+    headRev: str = ""
+    ledgerState: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class CrystallizeReportV2(BaseModel):
@@ -112,8 +116,11 @@ class CrystallizeReportV2(BaseModel):
 
 class BundleManifestSummary(BaseModel):
     schema_name: str = Field(default="TacitBundleV2", alias="schema")
+    schema_version: int = 3
     day: str
     bundle_sha256: str
+    day_root: str = ""
+    ledger_state: str = ""
     tier_a_count: int = 0
     tier_b_count: int = 0
     tier_c_count: int = 0

@@ -1,0 +1,160 @@
+/* Tacit v3.2.0 — Archival Dual-Theme Design Tokens (Void / Paper) */
+
+:root {
+  /* Native archival font stacks (zero external CDN dependencies) */
+  --font-serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Inter", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Menlo", "Monaco", "Cascadia Mono", ui-monospace, monospace;
+
+  /* Type scale (floor: 12px) */
+  --fs-display: 56px;
+  --fs-h1: 32px;
+  --fs-h2: 22px;
+  --fs-h3: 17px;
+  --fs-body: 15px;
+  --fs-small: 13px;
+  --fs-meta: 12px;
+
+  /* Spacing scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-16: 64px;
+
+  /* Radii */
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 16px;
+  --r-xl: 24px;
+  --r-pill: 999px;
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur: 200ms;
+  --dur-slow: 320ms;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Z-index layers */
+  --z-sticky: 10;
+  --z-header: 20;
+  --z-panel: 30;
+  --z-drawer: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+}
+
+@media (max-width: 900px) {
+  :root {
+    --fs-display: 40px;
+  }
+}
+
+html[data-theme="void"] {
+  color-scheme: dark;
+  --bg: #06070B;
+  --bg-glow-a: rgba(217, 155, 67, 0.13);
+  --bg-glow-b: rgba(45, 212, 191, 0.09);
+  --surface: rgba(17, 20, 28, 0.92);
+  --surface-2: rgba(255, 255, 255, 0.028);
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --card: rgba(17, 20, 28, 0.92);
+  --card-back-1: rgba(21, 25, 36, 0.94);
+  --card-back-2: rgba(16, 19, 28, 0.90);
+  --ink: #F4F2EA;
+  --ink-2: #A4A9B6;
+  --ink-3: #7F8696;
+  --ink-4: #4A5060;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --accent: #D99B43;
+  --accent-soft: rgba(217, 155, 67, 0.14);
+  --ok: #34D399;
+  --ok-soft: rgba(52, 211, 153, 0.13);
+  --warn: #F59E0B;
+  --warn-soft: rgba(245, 158, 11, 0.13);
+  --danger: #F87171;
+  --danger-soft: rgba(248, 113, 113, 0.13);
+  --info: #60A5FA;
+  --info-soft: rgba(96, 165, 250, 0.13);
+  --tier-a: #34D399;
+  --tier-b: #60A5FA;
+  --tier-c: #F59E0B;
+  --code-bg: #080A0F;
+  --code-fg: #E9E6DC;
+  --shadow-front: 0 40px 96px -24px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-back: 0 24px 64px -20px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --shadow-modal: 0 48px 112px -20px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(255, 255, 255, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --backdrop: rgba(6, 7, 11, 0.74);
+  --scroll-thumb: rgba(255, 255, 255, 0.16);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+
+  /* 10-color track palette (teal, indigo, amber, violet, pine, slate, rose, cyan, lime, orange) */
+  --trk-0: #2DD4BF; --trk-0-soft: rgba(45, 212, 191, 0.13);
+  --trk-1: #818CF8; --trk-1-soft: rgba(129, 140, 248, 0.13);
+  --trk-2: #F59E0B; --trk-2-soft: rgba(245, 158, 11, 0.13);
+  --trk-3: #A78BFA; --trk-3-soft: rgba(167, 139, 250, 0.13);
+  --trk-4: #34D399; --trk-4-soft: rgba(52, 211, 153, 0.13);
+  --trk-5: #94A3B8; --trk-5-soft: rgba(148, 163, 184, 0.14);
+  --trk-6: #FB7185; --trk-6-soft: rgba(251, 113, 133, 0.13);
+  --trk-7: #22D3EE; --trk-7-soft: rgba(34, 211, 238, 0.13);
+  --trk-8: #A3E635; --trk-8-soft: rgba(163, 230, 53, 0.13);
+  --trk-9: #FB923C; --trk-9-soft: rgba(251, 146, 60, 0.13);
+}
+
+html[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #F6F5F0;
+  --bg-glow-a: rgba(180, 125, 62, 0.08);
+  --bg-glow-b: rgba(15, 118, 110, 0.05);
+  --surface: #FFFFFF;
+  --surface-2: #FAF9F5;
+  --surface-hover: #F2F0E9;
+  --card: #FFFFFF;
+  --card-back-1: #FCFCFA;
+  --card-back-2: #F7F6F2;
+  --ink: #111215;
+  --ink-2: #4B4F58;
+  --ink-3: #666B77;
+  --ink-4: #A9ADB6;
+  --line: rgba(17, 18, 21, 0.09);
+  --line-strong: rgba(17, 18, 21, 0.16);
+  --accent: #B47D3E;
+  --accent-soft: rgba(180, 125, 62, 0.11);
+  --ok: #15803D;
+  --ok-soft: rgba(21, 128, 61, 0.10);
+  --warn: #B45309;
+  --warn-soft: rgba(180, 83, 9, 0.10);
+  --danger: #B91C1C;
+  --danger-soft: rgba(185, 28, 28, 0.08);
+  --info: #1D4ED8;
+  --info-soft: rgba(29, 78, 216, 0.09);
+  --tier-a: #15803D;
+  --tier-b: #1D4ED8;
+  --tier-c: #B45309;
+  --code-bg: #14161A;
+  --code-fg: #E8E6DF;
+  --shadow-front: 0 32px 72px -28px rgba(17, 18, 21, 0.16), 0 12px 24px -14px rgba(17, 18, 21, 0.08), 0 0 0 1px var(--line);
+  --shadow-back: 0 16px 36px -22px rgba(17, 18, 21, 0.14), 0 0 0 1px var(--line);
+  --shadow-modal: 0 40px 92px -24px rgba(17, 18, 21, 0.28), 0 0 0 1px var(--line-strong);
+  --backdrop: rgba(246, 245, 240, 0.72);
+  --scroll-thumb: rgba(17, 18, 21, 0.18);
+  --scroll-thumb-hover: rgba(17, 18, 21, 0.30);
+
+  /* 10-color track palette (teal, indigo, amber, violet, pine, slate, rose, cyan, lime, orange) */
+  --trk-0: #0F766E; --trk-0-soft: rgba(15, 118, 110, 0.10);
+  --trk-1: #4338CA; --trk-1-soft: rgba(67, 56, 202, 0.10);
+  --trk-2: #B45309; --trk-2-soft: rgba(180, 83, 9, 0.10);
+  --trk-3: #6D28D9; --trk-3-soft: rgba(109, 40, 217, 0.10);
+  --trk-4: #15803D; --trk-4-soft: rgba(21, 128, 61, 0.10);
+  --trk-5: #475569; --trk-5-soft: rgba(71, 85, 105, 0.11);
+  --trk-6: #BE123C; --trk-6-soft: rgba(190, 18, 60, 0.09);
+  --trk-7: #0E7490; --trk-7-soft: rgba(14, 116, 144, 0.10);
+  --trk-8: #4D7C0F; --trk-8-soft: rgba(77, 124, 15, 0.10);
+  --trk-9: #C2410C; --trk-9-soft: rgba(194, 65, 12, 0.10);
+}

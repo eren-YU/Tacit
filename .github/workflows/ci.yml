@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web (Node 22 + pnpm)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Run unit tests
+        run: pnpm run test
+
+      - name: Build production bundle
+        run: pnpm run build
+
+  python:
+    name: Python (3.12 + uv)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install package and dev dependencies
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Run pytest suite
+        run: pytest -q
+
+      - name: Check hook import isolation
+        shell: bash
+        run: |
+          TACIT_HOME="$(mktemp -d)"
+          IMPORT_LOG="$(mktemp)"
+          export TACIT_HOME
+          trap 'rm -rf "$TACIT_HOME" "$IMPORT_LOG"' EXIT
+          python -X importtime -m tacit.hooks.entry < /dev/null 2> "$IMPORT_LOG"
+          python - "$IMPORT_LOG" <<'PY'
+          import sys
+          from pathlib import Path
+
+          forbidden = (
+              "fastapi",
+              "pydantic",
+              "typer",
+              "rich",
+              "httpx",
+              "yaml",
+              "tacit.core.config",
+              "tacit.core.db",
+          )
+          imported = set()
+          for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore").splitlines():
+              if line.startswith("import time:") and "|" in line:
+                  mod = line.split("|")[-1].strip()
+                  if mod:
+                      imported.add(mod)
+
+          violations = sorted(
+              mod
+              for mod in imported
+              for prefix in forbidden
+              if mod == prefix or mod.startswith(prefix + ".")
+          )
+          if violations:
+              print(f"Forbidden modules loaded by tacit.hooks.entry: {violations}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Hook import isolation OK ({len(imported)} stdlib/light modules loaded)")
+          PY
+
+      - name: Run deterministic replay suite
+        run: tacit replay run

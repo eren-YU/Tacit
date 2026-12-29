@@ -170,6 +170,130 @@ class TieredScheduler:
             await self._run_tier3(cfg)
             self._last_tier3_week = week_key
 
+    def _publish_sse(self, event_type: str, payload: dict[str, Any]) -> None:
+        try:
+            from tacit.api.events import event_bus
+
+            event_bus.publish(event_type, payload)
+        except Exception as exc:
+            logger.debug("SSE publish skipped for %s: %s", event_type, exc)
+
+    async def _run_post_scan_sync(self) -> None:
+        try:
+            from tacit.hooks.ingest import ingest_injection_logs
+
+            ingested = await asyncio.to_thread(ingest_injection_logs, self.db)
+            if ingested > 0:
+                self._publish_sse("injection.logged", {"count": ingested, "source": "scheduler"})
+        except Exception as exc:
+            self._last_error = f"ingest_injections: {exc}"
+            logger.warning("Injection log ingestion failed: %s", exc)
+
+        try:
+            from tacit.knowledge.sync import sync_knowledge_from_db
+
+            sync_res = await asyncio.to_thread(sync_knowledge_from_db, self.db, actor="system")
+            changed = (
+                int(sync_res.get("created") or 0)
+                + int(sync_res.get("merged") or 0)
+                + int(sync_res.get("resolved") or 0)
+            )
+            if changed > 0:
+                self._publish_sse("knowledge.changed", {**sync_res, "source": "scheduler"})
+        except Exception as exc:
+            self._last_error = f"knowledge_sync: {exc}"
+            logger.warning("Knowledge sync failed: %s", exc)
+
+    async def _run_nightly_maintenance(self, cfg: TacitConfig, today_key: str) -> None:
+        sealed: list[dict[str, Any]] = []
+        try:
+            from tacit.ledger.seal import seal_due_days
+
+            sealed = await asyncio.to_thread(seal_due_days, self.db, cfg=cfg.ledger, today=today_key)
+            if sealed:
+                self._publish_sse(
+                    "ledger.changed",
+                    {
+                        "op": "seal",
+                        "days": [str(r.get("day") or "") for r in sealed if r.get("day")],
+                        "count": len(sealed),
+                        "source": "scheduler",
+                    },
+                )
+        except Exception as exc:
+            self._last_error = f"ledger_seal: {exc}"
+            logger.warning("Nightly ledger sealing failed: %s", exc)
+
+        if cfg.ledger.timestamp == "ots":
+            try:
+                from tacit.core.config import get_ledger_dir
+                from tacit.ledger.gitops import upgrade_ots_files
+
+                await asyncio.to_thread(upgrade_ots_files, get_ledger_dir())
+            except Exception as exc:
+                self._last_error = f"ots_upgrade: {exc}"
+                logger.warning("Nightly OTS upgrade failed: %s", exc)
+
+        if sealed:
+            try:
+                from tacit.knowledge.extractor import extract_knowledge_for_day
+            except Exception as exc:
+                self._last_error = f"knowledge_extract_import: {exc}"
+                logger.warning("Failed to import knowledge extractor: %s", exc)
+            else:
+                for rec in sealed:
+                    day = str(rec.get("day") or "").strip()[:10]
+                    if not day:
+                        continue
+                    day_root = str(rec.get("rev_id") or "").strip()
+                    extract_res: dict[str, Any] | None = None
+                    try:
+                        extract_res = await extract_knowledge_for_day(
+                            self.db,
+                            day,
+                            cfg=cfg,
+                            day_root=day_root,
+                        )
+                    except Exception as exc:
+                        self._last_error = f"knowledge_extract:{day}: {exc}"
+                        logger.warning(
+                            "Knowledge extraction failed for %s (%s); trying offline regex fallback",
+                            day,
+                            exc,
+                        )
+                        try:
+                            offline_cfg = cfg.model_copy(
+                                update={"gateway": cfg.gateway.model_copy(update={"provider": "offline"})}
+                            )
+                            extract_res = await extract_knowledge_for_day(
+                                self.db,
+                                day,
+                                cfg=offline_cfg,
+                                day_root=day_root,
+                            )
+                        except Exception as fb_exc:
+                            self._last_error = f"knowledge_extract_fallback:{day}: {fb_exc}"
+                            logger.warning("Offline regex fallback failed for %s: %s", day, fb_exc)
+
+                    if isinstance(extract_res, dict):
+                        changed = sum(
+                            int(extract_res.get(k) or 0)
+                            for k in ("created", "merged", "superseded", "resolved")
+                        )
+                        if changed > 0:
+                            self._publish_sse(
+                                "knowledge.changed",
+                                {**extract_res, "day": day, "source": "scheduler"},
+                            )
+
+        try:
+            from tacit.metrics.compound import compute_daily_metrics
+
+            await asyncio.to_thread(compute_daily_metrics, self.db, today_key)
+        except Exception as exc:
+            self._last_error = f"daily_metrics: {exc}"
+            logger.warning("Nightly daily metrics computation failed: %s", exc)
+
     async def _run_v2_substrate_scan(self, cfg: TacitConfig) -> None:
         try:
             from tacit.substrate.bundler import SubstrateBundler
@@ -181,6 +305,7 @@ class TieredScheduler:
         except Exception as exc:
             self._last_error = f"v2_scan: {exc}"
             logger.warning("v2 substrate auto-scan failed: %s", exc)
+        await self._run_post_scan_sync()
 
     async def _run_v2_nightly_compile(self, cfg: TacitConfig, today_key: str) -> bool:
         from tacit.core.config import resolve_runtime_api_key
@@ -212,6 +337,7 @@ class TieredScheduler:
                 compiler = FolioLLMCompiler(db=self.db, config=cfg)
                 await compiler.compile_day(target_day, force=False)
             self._last_error = ""
+            await self._run_nightly_maintenance(cfg, today_key)
             return True
         except Exception as exc:
             self._last_error = f"v2_compile: {exc}"
@@ -248,6 +374,7 @@ class TieredScheduler:
         except Exception as exc:
             self._last_error = f"tier1: {exc}"
             logger.warning("Tier-1 incremental scan failed: %s", exc)
+        await self._run_post_scan_sync()
 
     async def _run_tier2(self, cfg: TacitConfig) -> None:
         try:
@@ -264,6 +391,8 @@ class TieredScheduler:
         except Exception as exc:
             self._last_error = f"tier2: {exc}"
             logger.warning("Tier-2 daily council refine failed: %s", exc)
+        today_key = _local_now(cfg.timezone).strftime("%Y-%m-%d")
+        await self._run_nightly_maintenance(cfg, today_key)
 
     async def _run_tier3(self, cfg: TacitConfig) -> None:
         try:

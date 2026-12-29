@@ -1,0 +1,42 @@
+{
+  "schema": "TacitBundleV2",
+  "day": "2026-12-21",
+  "bundle_sha256": "59116dc90bc19b12a1fce346f35e6c56e4951a584a85dc3f3f868e42e58e855c",
+  "tier_a_count": 2,
+  "tier_b_count": 1,
+  "tier_c_count": 1,
+  "total_clean_events": 4,
+  "filtered_count": 0,
+  "starred_count": 0,
+  "excluded_count": 0,
+  "filtered_stats": {},
+  "projects": [
+    "demo-notes"
+  ],
+  "sources": {
+    "git": 1,
+    "proof": 1,
+    "codex": 1,
+    "agy": 1
+  },
+  "spectrum": [
+    [
+      13.1,
+      13.7,
+      "INFRA"
+    ],
+    [
+      14.9,
+      16.9,
+      "FEATURE"
+    ],
+    [
+      17.7,
+      18.0,
+      "QUALITY"
+    ]
+  ],
+  "flow_minutes": 162,
+  "updated_at": "2026-12-21T18:00:00Z",
+  "bundle_dir": "fixtures/case-02-fts/bundle"
+}

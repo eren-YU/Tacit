@@ -240,6 +240,50 @@ def get_plugins_dir() -> Path:
     return get_tacit_home() / "plugins"
 
 
+def get_objects_dir() -> Path:
+    return get_tacit_home() / "objects"
+
+
+def get_ledger_dir() -> Path:
+    return get_tacit_home() / "ledger"
+
+
+def get_hooks_dir() -> Path:
+    return get_tacit_home() / "hooks"
+
+
+def get_replay_dir() -> Path:
+    return get_tacit_home() / "replay"
+
+
+class LedgerConfig(BaseModel):
+    seal_after_days: int = Field(default=2, ge=0, le=30)
+    sign: Literal["off", "ssh"] = "off"
+    timestamp: Literal["off", "ots"] = "off"
+    min_evidence_coverage: float = Field(default=0.6, ge=0.0, le=1.0)
+    git: Literal["auto", "off"] = "auto"
+
+
+class HooksConfig(BaseModel):
+    enabled: bool = True
+    pretool_guard: bool = False
+    min_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    excluded_projects: list[str] = Field(default_factory=list)
+    events: list[str] = Field(default_factory=lambda: ["session", "prompt"])
+    server_port: int = Field(default=7420, ge=1, le=65535)
+
+
+class McpConfig(BaseModel):
+    write_enabled: bool = True
+    max_writes_per_session: int = Field(default=30, ge=1, le=200)
+
+
+class EmbeddingConfig(BaseModel):
+    provider: Literal["auto", "ollama", "openai_compatible", "gemini", "fastembed", "off"] = "auto"
+    model: str = ""
+    base_url: str = ""
+
+
 class GatewayConfig(BaseModel):
     provider: Literal[
         "openai_compatible",
@@ -311,6 +355,7 @@ class PrivacyExclusionWindow(BaseModel):
 
 
 class TacitConfig(BaseModel):
+    config_version: int = 3
     timezone: str = "Asia/Shanghai"
     active_pack_id: str = "ai-native-builder"
     red_team_threshold: float = Field(default=8.8, ge=5.0, le=10.0)
@@ -355,6 +400,10 @@ class TacitConfig(BaseModel):
     auto_compile_hour: int = Field(default=22, ge=0, le=23)
     collector_max_seconds: int = Field(default=120, ge=10, le=600)
     excerpt_max_chars: int = Field(default=4000, ge=500, le=16000)
+    ledger: LedgerConfig = Field(default_factory=LedgerConfig)
+    hooks: HooksConfig = Field(default_factory=HooksConfig)
+    mcp: McpConfig = Field(default_factory=McpConfig)
+    embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
 
     def masked_dict(self) -> dict[str, Any]:
         data = self.model_dump()
@@ -418,6 +467,17 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _migrate_config_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    data = dict(raw)
+    if not isinstance(data.get("config_version"), int) or data["config_version"] < 3:
+        data["config_version"] = 3
+    data.setdefault("ledger", {})
+    data.setdefault("hooks", {})
+    data.setdefault("mcp", {})
+    data.setdefault("embedding", {})
+    return data
+
+
 def load_config() -> TacitConfig:
     path = get_config_path()
     if not path.exists():
@@ -428,6 +488,8 @@ def load_config() -> TacitConfig:
         return cfg
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = _migrate_config_dict(raw)
         return TacitConfig.model_validate(raw)
     except Exception:
         return TacitConfig()
@@ -475,6 +537,11 @@ def build_v2_settings_dict(cfg: TacitConfig) -> dict[str, Any]:
         "editorial_style": cfg.editorial_style,
         "custom_compile_prompt": cfg.custom_compile_prompt,
         "plugins_dir": str(get_plugins_dir()),
+        "config_version": cfg.config_version,
+        "ledger": cfg.ledger.model_dump(),
+        "hooks": cfg.hooks.model_dump(),
+        "mcp": cfg.mcp.model_dump(),
+        "embedding": cfg.embedding.model_dump(),
         "gateway": {
             "provider": gw["provider"],
             "base_url": gw["base_url"],

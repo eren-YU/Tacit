@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,56 @@ _SKIP_TYPES: frozenset[str] = frozenset(
 )
 _SKIP_BLOCK_TYPES: frozenset[str] = frozenset({"thinking", "redacted_thinking", "reasoning"})
 _MAX_EVENTS_PER_SESSION = 80
+_KNOWLEDGE_REF_RE = re.compile(r"#(K[0-9a-f]{10})(?![0-9a-f])")
+_SKILL_MD_PATH_RE = re.compile(r"skills/([a-z0-9][a-z0-9_-]{0,63})/SKILL\.md", re.IGNORECASE)
+
+
+def _extract_knowledge_refs(text: str) -> list[str]:
+    if not text or "#K" not in text:
+        return []
+    return sorted(set(_KNOWLEDGE_REF_RE.findall(text)))
+
+
+def _extract_skill_tool_slug(tool_input: Any) -> str:
+    parsed = tool_input
+    if isinstance(tool_input, str):
+        stripped = tool_input.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return ""
+        else:
+            return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in ("skill", "name", "skill_name"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
+
+
+def _extract_skill_md_slugs(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        haystack = raw
+    else:
+        try:
+            haystack = json.dumps(raw, ensure_ascii=False, default=str)
+        except Exception:
+            haystack = str(raw)
+    if "skill.md" not in haystack.lower():
+        return []
+    seen: set[str] = set()
+    slugs: list[str] = []
+    for match in _SKILL_MD_PATH_RE.finditer(haystack):
+        slug = match.group(1).lower()
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return slugs
 
 
 class ClaudeCodeCollector(BaseCollector):
@@ -139,6 +190,7 @@ class ClaudeCodeCollector(BaseCollector):
                         session_events.append(ev)
                 else:
                     is_api_err = bool(entry.get("isApiErrorMessage"))
+                    refs = _extract_knowledge_refs(text)
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind="tool_failure" if is_api_err else "assistant_final",
@@ -152,6 +204,7 @@ class ClaudeCodeCollector(BaseCollector):
                         title=first_title or f"Claude {session_id[:8]}",
                         role="assistant",
                         is_error=is_api_err,
+                        metadata={"knowledge_refs": refs} if refs else None,
                     )
                     if ev:
                         session_events.append(ev)
@@ -207,6 +260,7 @@ class ClaudeCodeCollector(BaseCollector):
                         if etype == "user"
                         else ("tool_failure" if is_api_err else "assistant_final")
                     )
+                    refs = _extract_knowledge_refs(txt) if etype == "assistant" else []
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind=kind,
@@ -220,6 +274,7 @@ class ClaudeCodeCollector(BaseCollector):
                         title=first_title or f"Claude {session_id[:8]}",
                         role=etype,
                         is_error=is_api_err,
+                        metadata={"knowledge_refs": refs} if refs else None,
                     )
                     if ev:
                         session_events.append(ev)
@@ -251,9 +306,10 @@ class ClaudeCodeCollector(BaseCollector):
                 elif btype == "tool_use":
                     tname = str(block.get("name") or "tool")
                     tid = str(block.get("id") or "")
+                    tool_input = block.get("input")
                     if tid:
                         tool_names[tid] = tname
-                    summary = summarize_tool_args(tname, block.get("input"))
+                    summary = summarize_tool_args(tname, tool_input)
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind="tool_call",
@@ -271,6 +327,49 @@ class ClaudeCodeCollector(BaseCollector):
                     )
                     if ev:
                         session_events.append(ev)
+                    emitted_slugs: set[str] = set()
+                    if tname == "Skill":
+                        slug = _extract_skill_tool_slug(tool_input)
+                        if slug:
+                            emitted_slugs.add(slug)
+                            skill_ev = ctx.build_event(
+                                source=self.source_name,
+                                kind="skill_invoked",
+                                occurred_at=ts,
+                                identity=f"{block_id}:skill:{slug}",
+                                text=f"Skill invoked: {slug}",
+                                source_ref=source_ref,
+                                thread_id=session_id,
+                                project=project,
+                                cwd=cwd,
+                                title=first_title or f"Claude skill {session_id[:8]}",
+                                role="assistant",
+                                metadata={"skill_slug": slug, "detection": "skill_tool"},
+                                max_chars=240,
+                            )
+                            if skill_ev:
+                                session_events.append(skill_ev)
+                    for slug in _extract_skill_md_slugs(tool_input):
+                        if slug in emitted_slugs:
+                            continue
+                        emitted_slugs.add(slug)
+                        skill_ev = ctx.build_event(
+                            source=self.source_name,
+                            kind="skill_invoked",
+                            occurred_at=ts,
+                            identity=f"{block_id}:skill_md:{slug}",
+                            text=f"Skill referenced: {slug}",
+                            source_ref=source_ref,
+                            thread_id=session_id,
+                            project=project,
+                            cwd=cwd,
+                            title=first_title or f"Claude skill {session_id[:8]}",
+                            role="assistant",
+                            metadata={"skill_slug": slug, "detection": "skill_md_path"},
+                            max_chars=240,
+                        )
+                        if skill_ev:
+                            session_events.append(skill_ev)
 
                 elif btype == "tool_result":
                     tid = str(block.get("tool_use_id") or "")

@@ -1,0 +1,231 @@
+/* Tacit v3.2.0 App Shell — TopNav, demo banner, mobile menu, and route host */
+
+.app-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-nav {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  height: 58px;
+  padding: 0 var(--sp-6);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line);
+}
+
+.app-nav-left,
+.app-nav-right {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.app-brand {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-serif);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  text-decoration: none;
+  margin-right: var(--sp-4);
+  white-space: nowrap;
+}
+
+.app-brand-dot {
+  color: var(--accent);
+}
+
+.app-nav-links {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.app-nav-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-md);
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color var(--dur-fast) ease, background var(--dur-fast) ease;
+}
+
+.app-nav-link:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.app-nav-link[aria-current="page"] {
+  color: var(--ink);
+  background: var(--surface-hover);
+  font-weight: 600;
+}
+
+.app-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #0b0c10;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.app-search-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 34px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.app-search-btn:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.app-settings-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.app-api-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 2px var(--bg);
+  pointer-events: none;
+}
+
+.app-demo-banner {
+  position: sticky;
+  top: 58px;
+  z-index: calc(var(--z-header) - 1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-3);
+  padding: 6px var(--sp-4);
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--ink);
+  font-size: var(--fs-small);
+}
+
+.app-demo-exit {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: var(--fs-small);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.app-main {
+  flex: 1 0 auto;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: var(--sp-6);
+}
+
+.app-main--wide {
+  max-width: none;
+  padding: 0;
+}
+
+.app-loading {
+  padding: var(--sp-8);
+}
+
+.app-mobile-only {
+  display: none;
+}
+
+.app-more-menu {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.app-more-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: var(--fs-body);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+@media (max-width: 899px) {
+  .app-nav {
+    padding: 0 var(--sp-3);
+    gap: var(--sp-2);
+  }
+  .app-brand {
+    margin-right: var(--sp-1);
+    font-size: 19px;
+  }
+  .app-nav-link {
+    padding: 0 8px;
+    font-size: var(--fs-meta);
+  }
+  .app-desktop-only {
+    display: none;
+  }
+  .app-mobile-only {
+    display: inline-flex;
+  }
+  .app-main {
+    padding: var(--sp-4) var(--sp-3);
+  }
+  .app-demo-banner {
+    flex-wrap: wrap;
+    font-size: var(--fs-meta);
+  }
+}

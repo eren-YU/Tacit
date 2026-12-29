@@ -1,0 +1,18 @@
+[
+  {
+    "event_id": "ev-fts-b1",
+    "tier": "B",
+    "source": "codex",
+    "kind": "assistant_final",
+    "occurred_at": "2026-12-21T13:15:00+08:00",
+    "project": "demo-notes",
+    "title": "Chose built-in FTS5 trigram tokenizer over external jieba dependency",
+    "excerpt": "Bundling an external jieba dictionary added 14 MB and broke air-gapped wheel builds. Selected SQLite built-in FTS5 tokenize='trigram' with a short-query LIKE path for 1-2 CJK characters.",
+    "source_ref": "codex:session-demo-fts-01",
+    "time_basis": "turn",
+    "metadata": {
+      "decision": "fts5_trigram"
+    },
+    "curation": "normal"
+  }
+]

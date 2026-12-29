@@ -1,0 +1,18 @@
+[
+  {
+    "event_id": "ev-fts-c1",
+    "tier": "C",
+    "source": "agy",
+    "kind": "user_intent",
+    "occurred_at": "2026-12-21T17:50:00+08:00",
+    "project": "demo-notes",
+    "title": "Evaluate WAL checkpoint threshold during full FTS5 reindex",
+    "excerpt": "Check whether wal_autocheckpoint=1000 causes write pauses during bulk rebuilds of notes_fts across 200k rows.",
+    "source_ref": "agy:session-demo-fts-02",
+    "time_basis": "turn",
+    "metadata": {
+      "unfinished": true
+    },
+    "curation": "normal"
+  }
+]

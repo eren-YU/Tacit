@@ -1,0 +1,18 @@
+[
+  {
+    "event_id": "ev-pool-b1",
+    "tier": "B",
+    "source": "codex",
+    "kind": "assistant_final",
+    "occurred_at": "2026-12-20T11:40:00+08:00",
+    "project": "demo-api",
+    "title": "Rejected pgbouncer session mode after hitting 400 connection cap",
+    "excerpt": "Session mode kept backend connections pinned per worker, hitting the 400 connection ceiling during burst tests. Chose transaction mode with statement_cache_size=0 instead of raising max_connections.",
+    "source_ref": "codex:session-demo-pool-01",
+    "time_basis": "turn",
+    "metadata": {
+      "decision": "transaction_mode"
+    },
+    "curation": "normal"
+  }
+]

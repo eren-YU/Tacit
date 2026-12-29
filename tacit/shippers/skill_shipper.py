@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from tacit.core.schemas import ProposalCard
+
+if TYPE_CHECKING:
+    from tacit.core.db import TacitDB
 
 _INVALID_SLUG_CHARS = re.compile(r"[^a-z0-9_-]+")
 _MULTI_HYPHEN = re.compile(r"-{2,}")
@@ -151,15 +156,43 @@ def _resolve_targets(target_dirs: list[str], custom_dir: str) -> list[Path]:
     return resolved
 
 
+def _record_shipped_skill(
+    db: TacitDB,
+    *,
+    slug: str,
+    proposal_id: str,
+    paths: list[str],
+    content_digest: str,
+    shipped_at: str,
+) -> None:
+    paths_json = json.dumps(paths, ensure_ascii=False)
+    with db._lock, db._conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO shipped_skills (slug, proposal_id, paths_json, content_digest, shipped_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                proposal_id = excluded.proposal_id,
+                paths_json = excluded.paths_json,
+                content_digest = excluded.content_digest,
+                shipped_at = excluded.shipped_at
+            """,
+            (slug, proposal_id, paths_json, content_digest, shipped_at),
+        )
+
+
 def ship_skill(
     proposal: ProposalCard,
     target_dirs: list[str],
     custom_dir: str = "",
+    db: TacitDB | None = None,
 ) -> list[str]:
     """Write a skill proposal's SKILL.md atomically to each target skill directory.
 
     Creates a ``SKILL.md.bak.<timestamp>`` backup beside any existing file whose
-    contents differ before replacing it.
+    contents differ before replacing it. When ``db`` is provided (or ``TACIT_HOME``
+    points to an initialized Tacit database), records the shipped skill digest in
+    ``shipped_skills``.
     """
     roots = _resolve_targets(target_dirs, custom_dir)
     if not roots:
@@ -181,5 +214,33 @@ def ship_skill(
         _backup_if_different(skill_file, final_content)
         _atomic_write_text(skill_file, final_content)
         written_paths.append(str(skill_file))
+
+    content_digest = hashlib.sha256(final_content.encode("utf-8")).hexdigest()
+    shipped_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    if db is not None:
+        _record_shipped_skill(
+            db,
+            slug=slug,
+            proposal_id=proposal.proposal_id,
+            paths=written_paths,
+            content_digest=content_digest,
+            shipped_at=shipped_at,
+        )
+    elif os.environ.get("TACIT_HOME"):
+        try:
+            from tacit.core.config import get_db_path
+            from tacit.core.db import TacitDB as _TacitDB
+
+            if get_db_path().exists():
+                _record_shipped_skill(
+                    _TacitDB(),
+                    slug=slug,
+                    proposal_id=proposal.proposal_id,
+                    paths=written_paths,
+                    content_digest=content_digest,
+                    shipped_at=shipped_at,
+                )
+        except Exception:
+            pass
 
     return written_paths

@@ -35,6 +35,36 @@ _EXCLUDED_FIRST_PROMPT_MARKERS = (
 )
 _MAX_EVENTS_PER_SESSION = 80
 _PATH_HINT_RE = re.compile(r"(/Users/[^\s\"'<>)\]\}]+)")
+_KNOWLEDGE_REF_RE = re.compile(r"#(K[0-9a-f]{10})(?![0-9a-f])")
+_SKILL_MD_PATH_RE = re.compile(r"skills/([a-z0-9][a-z0-9_-]{0,63})/SKILL\.md", re.IGNORECASE)
+
+
+def _extract_knowledge_refs(text: str) -> list[str]:
+    if not text or "#K" not in text:
+        return []
+    return sorted(set(_KNOWLEDGE_REF_RE.findall(text)))
+
+
+def _extract_skill_md_slugs(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        haystack = raw
+    else:
+        try:
+            haystack = json.dumps(raw, ensure_ascii=False, default=str)
+        except Exception:
+            haystack = str(raw)
+    if "skill.md" not in haystack.lower():
+        return []
+    seen: set[str] = set()
+    slugs: list[str] = []
+    for match in _SKILL_MD_PATH_RE.finditer(haystack):
+        slug = match.group(1).lower()
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return slugs
 
 
 def _hint_cwd_from_tool_calls(tool_calls: list[Any]) -> str:
@@ -253,10 +283,43 @@ class AGYCollector(BaseCollector):
                         )
                         if ev:
                             session_events.append(ev)
+                    emitted_skill_slugs: set[str] = set()
+                    for tc in tool_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        for slug in _extract_skill_md_slugs(tc.get("args")):
+                            if slug in emitted_skill_slugs:
+                                continue
+                            emitted_skill_slugs.add(slug)
+                            skill_ev = ctx.build_event(
+                                source=self.source_name,
+                                kind="skill_invoked",
+                                occurred_at=created_at,
+                                identity=f"{identity}:skill_md:{slug}",
+                                text=f"Skill referenced: {slug}",
+                                source_ref=source_ref,
+                                thread_id=session_id,
+                                project=session_project,
+                                cwd=session_cwd,
+                                title=first_user_title or f"AGY skill {session_id[:8]}",
+                                role="assistant",
+                                metadata={
+                                    "step_index": step_index,
+                                    "skill_slug": slug,
+                                    "detection": "skill_md_path",
+                                },
+                                max_chars=240,
+                            )
+                            if skill_ev:
+                                session_events.append(skill_ev)
                     continue
 
                 content = entry.get("content")
                 if isinstance(content, str) and content.strip():
+                    refs = _extract_knowledge_refs(content)
+                    final_meta: dict[str, Any] = {"step_index": step_index}
+                    if refs:
+                        final_meta["knowledge_refs"] = refs
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind="assistant_final",
@@ -269,7 +332,7 @@ class AGYCollector(BaseCollector):
                         cwd=session_cwd,
                         title=first_user_title or f"AGY {session_id[:8]}",
                         role="assistant",
-                        metadata={"step_index": step_index},
+                        metadata=final_meta,
                     )
                     if ev:
                         session_events.append(ev)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -30,6 +31,36 @@ from tacit.security.guardrails import (
 )
 
 _MAX_EVENTS_PER_THREAD = 100
+_KNOWLEDGE_REF_RE = re.compile(r"#(K[0-9a-f]{10})(?![0-9a-f])")
+_SKILL_MD_PATH_RE = re.compile(r"skills/([a-z0-9][a-z0-9_-]{0,63})/SKILL\.md", re.IGNORECASE)
+
+
+def _extract_knowledge_refs(text: str) -> list[str]:
+    if not text or "#K" not in text:
+        return []
+    return sorted(set(_KNOWLEDGE_REF_RE.findall(text)))
+
+
+def _extract_skill_md_slugs(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        haystack = raw
+    else:
+        try:
+            haystack = json.dumps(raw, ensure_ascii=False, default=str)
+        except Exception:
+            haystack = str(raw)
+    if "skill.md" not in haystack.lower():
+        return []
+    seen: set[str] = set()
+    slugs: list[str] = []
+    for match in _SKILL_MD_PATH_RE.finditer(haystack):
+        slug = match.group(1).lower()
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return slugs
 
 
 def _is_subagent_source(source: Any, thread_source: Any = None) -> bool:
@@ -294,6 +325,11 @@ class CodexCollector(BaseCollector):
                     if role == "user" and not title:
                         title = " ".join(text.splitlines()[0].split())[:100]
                     kind = "user_intent" if role == "user" else "assistant_final"
+                    msg_meta: dict[str, Any] = {"ordinal": ordinal}
+                    if role == "assistant":
+                        refs = _extract_knowledge_refs(text)
+                        if refs:
+                            msg_meta["knowledge_refs"] = refs
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind=kind,
@@ -306,7 +342,7 @@ class CodexCollector(BaseCollector):
                         cwd=cwd,
                         title=title or f"Codex {effective_tid[:8]}",
                         role=role,
-                        metadata={"ordinal": ordinal},
+                        metadata=msg_meta,
                     )
                     if ev:
                         parsed_events.append(ev)
@@ -357,6 +393,24 @@ class CodexCollector(BaseCollector):
                     )
                     if ev:
                         parsed_events.append(ev)
+                    for slug in _extract_skill_md_slugs(raw_arg):
+                        skill_ev = ctx.build_event(
+                            source=self.source_name,
+                            kind="skill_invoked",
+                            occurred_at=ts,
+                            identity=f"{identity}:skill_md:{slug}",
+                            text=f"Skill referenced: {slug}",
+                            source_ref=source_ref,
+                            thread_id=effective_tid,
+                            project=project,
+                            cwd=cwd,
+                            title=title or f"Codex skill {effective_tid[:8]}",
+                            role="assistant",
+                            metadata={"skill_slug": slug, "detection": "skill_md_path"},
+                            max_chars=240,
+                        )
+                        if skill_ev:
+                            parsed_events.append(skill_ev)
 
                 elif ptype in ("custom_tool_call_output", "function_call_output"):
                     cid = str(payload.get("call_id") or "")
@@ -435,6 +489,7 @@ class CodexCollector(BaseCollector):
                     seen_msg_keys.add(dedup_key)
                     if role == "user" and not title:
                         title = " ".join(text.splitlines()[0].split())[:100]
+                    refs = _extract_knowledge_refs(text) if role == "assistant" else []
                     ev = ctx.build_event(
                         source=self.source_name,
                         kind="user_intent" if role == "user" else "assistant_final",
@@ -447,6 +502,7 @@ class CodexCollector(BaseCollector):
                         cwd=cwd,
                         title=title or f"Codex {effective_tid[:8]}",
                         role=role,
+                        metadata={"knowledge_refs": refs} if refs else None,
                     )
                     if ev:
                         parsed_events.append(ev)
@@ -457,6 +513,26 @@ class CodexCollector(BaseCollector):
                     output = str(item.get("aggregated_output") or "")
                     cmd_raw = item.get("command")
                     cmd_label = summarize_tool_args("shell", cmd_raw, max_len=160)
+                    cmd_project = infer_project_name(cwd=cmd_cwd, source_ref=str(path))
+                    cmd_ts = payload.get("completed_at_ms") or ts
+                    for slug in _extract_skill_md_slugs(cmd_raw):
+                        skill_ev = ctx.build_event(
+                            source=self.source_name,
+                            kind="skill_invoked",
+                            occurred_at=cmd_ts,
+                            identity=f"{identity}:cmd_skill_md:{slug}",
+                            text=f"Skill referenced: {slug}",
+                            source_ref=source_ref,
+                            thread_id=effective_tid,
+                            project=cmd_project,
+                            cwd=cmd_cwd,
+                            title=title or f"Codex skill {effective_tid[:8]}",
+                            role="assistant",
+                            metadata={"skill_slug": slug, "detection": "skill_md_path"},
+                            max_chars=240,
+                        )
+                        if skill_ev:
+                            parsed_events.append(skill_ev)
                     is_fail = (
                         (exit_code is not None and exit_code != 0)
                         or status in ("error", "failed")

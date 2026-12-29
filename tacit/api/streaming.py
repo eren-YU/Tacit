@@ -27,7 +27,10 @@ router = APIRouter(prefix="/api/v1", tags=["radar-mcp-stream"])
 
 _HEARTBEAT_INTERVAL_SECONDS = 15.0
 _DEFAULT_LAUNCHD_LABEL = "io.tacit.nightly-refinery"
-_DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05"
+try:
+    from tacit.mcp.server import MCP_PROTOCOL_VERSION as _DEFAULT_MCP_PROTOCOL_VERSION
+except Exception:
+    _DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05"
 _TERMINAL_PROGRESS_STAGES = frozenset({"done", "failed", "error"})
 
 
@@ -211,7 +214,7 @@ async def get_cognitive_radar(
 
 @router.get("/mcp/config-snippet")
 async def get_mcp_config_snippet() -> dict[str, Any]:
-    """Return read-only MCP tool definitions and client configuration snippets."""
+    """Return MCP tool definitions (read & write) and client configuration snippets."""
     try:
         from tacit.mcp import server as mcp_server
         from tacit.mcp.server import TOOL_DEFINITIONS, build_mcp_config_snippets
@@ -221,15 +224,75 @@ async def get_mcp_config_snippet() -> dict[str, Any]:
             detail="tacit.mcp.server module is not available yet.",
         ) from exc
 
+    cfg = load_config()
+    write_enabled = bool(getattr(getattr(cfg, "mcp", None), "write_enabled", True))
     protocol_version = (
-        getattr(mcp_server, "PROTOCOL_VERSION", None)
-        or getattr(mcp_server, "MCP_PROTOCOL_VERSION", None)
+        getattr(mcp_server, "MCP_PROTOCOL_VERSION", None)
+        or getattr(mcp_server, "PROTOCOL_VERSION", None)
         or _DEFAULT_MCP_PROTOCOL_VERSION
     )
+
+    base_defs = list(TOOL_DEFINITIONS or [])
+    read_attr = getattr(mcp_server, "READ_TOOL_DEFINITIONS", None)
+    write_attr = getattr(mcp_server, "WRITE_TOOL_DEFINITIONS", None)
+
+    def _is_write_tool(defn: dict[str, Any]) -> bool:
+        ann = defn.get("annotations")
+        if isinstance(ann, dict) and ann.get("readOnlyHint") is False:
+            return True
+        if str(defn.get("access") or "").lower() == "write":
+            return True
+        return False
+
+    read_tools: list[dict[str, Any]] = []
+    write_tools: list[dict[str, Any]] = []
+    seen_read: set[str] = set()
+    seen_write: set[str] = set()
+
+    if isinstance(read_attr, list):
+        for t in read_attr:
+            if isinstance(t, dict) and str(t.get("name") or "") not in seen_read:
+                seen_read.add(str(t.get("name") or ""))
+                read_tools.append(t)
+    if isinstance(write_attr, list):
+        for t in write_attr:
+            if isinstance(t, dict) and str(t.get("name") or "") not in seen_write:
+                seen_write.add(str(t.get("name") or ""))
+                write_tools.append(t)
+
+    for t in base_defs:
+        if not isinstance(t, dict):
+            continue
+        t_name = str(t.get("name") or "")
+        if _is_write_tool(t) or t_name in seen_write:
+            if t_name not in seen_write:
+                seen_write.add(t_name)
+                write_tools.append(t)
+        else:
+            if t_name not in seen_read:
+                seen_read.add(t_name)
+                read_tools.append(t)
+
+    combined_tools: list[dict[str, Any]] = []
+    seen_combined: set[str] = set()
+    candidates = [*read_tools, *write_tools] if write_enabled else read_tools
+    for t in candidates:
+        if not isinstance(t, dict):
+            continue
+        t_name = str(t.get("name") or "")
+        if t_name and t_name in seen_combined:
+            continue
+        if t_name:
+            seen_combined.add(t_name)
+        combined_tools.append(t)
+
     snippets = build_mcp_config_snippets(sys.executable)
     return {
         "protocol_version": str(protocol_version),
-        "tools": TOOL_DEFINITIONS,
+        "tools": combined_tools,
+        "read_tools": read_tools,
+        "write_tools": write_tools,
+        "write_enabled": write_enabled,
         "snippets": snippets,
         "server_command": f"{sys.executable} -m tacit.mcp.server",
     }

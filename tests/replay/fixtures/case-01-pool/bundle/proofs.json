@@ -1,0 +1,40 @@
+[
+  {
+    "event_id": "ev-pool-a1",
+    "tier": "A",
+    "source": "git",
+    "kind": "git_commit",
+    "occurred_at": "2026-12-20T14:22:00+08:00",
+    "project": "demo-api",
+    "title": "fix(db): disable asyncpg prepared statement cache for pgbouncer transaction mode",
+    "excerpt": "commit a1b2c3d by builder@oss.dev in demo-api/db/pool.py: switched DSN to pgbouncer transaction pooling, set statement_cache_size=0 and prepared_statement_cache_size=0 to eliminate DuplicatePreparedStatementError.",
+    "source_ref": "git:demo-api@a1b2c3d",
+    "time_basis": "author",
+    "metadata": {
+      "commit": "a1b2c3d",
+      "author": "builder@oss.dev",
+      "files": ["db/pool.py", "deploy/pgbouncer.ini"]
+    },
+    "curation": "normal"
+  },
+  {
+    "event_id": "ev-pool-a2",
+    "tier": "A",
+    "source": "proof",
+    "kind": "experiment_result",
+    "occurred_at": "2026-12-20T16:05:00+08:00",
+    "project": "demo-api",
+    "title": "loadtest-pgbouncer.json",
+    "excerpt": "status=completed all_gates_ok=true requests=12000 errors=0 p99_before_ms=42 p99_after_ms=11 peak_pg_conns=48 (down from 396).",
+    "source_ref": "demo-api/docs/reports/loadtest-pgbouncer.json",
+    "time_basis": "mtime",
+    "metadata": {
+      "requests": 12000,
+      "errors": 0,
+      "p99_before_ms": 42,
+      "p99_after_ms": 11,
+      "peak_pg_conns": 48
+    },
+    "curation": "normal"
+  }
+]

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from tacit.api.events import event_bus
 from tacit.collectors.base import BaseCollector, CollectorContext
 from tacit.collectors.git_harbor import GitCollector, HarborCollector
 from tacit.collectors.obsidian_feishu import FeishuCollector, ObsidianCollector
@@ -21,11 +22,18 @@ from tacit.core.config import (
     TacitConfig,
     get_bundles_dir,
     get_inbox_dir,
+    get_ledger_dir,
+    get_objects_dir,
     get_repo_root,
+    get_tacit_home,
     load_config,
 )
 from tacit.core.db import TacitDB
 from tacit.core.schemas import CollectorStatus, TraceEvent
+from tacit.ledger.chain import LedgerChain
+from tacit.ledger.hashing import day_root as compute_day_root
+from tacit.ledger.objects import ObjectStore
+from tacit.ledger.seal import compute_day_state, record_bundle_revision
 from tacit.security.guardrails import TZ, iso, parse_ts, redact
 from tacit.substrate.discovery import discover_project_roots
 from tacit.substrate.filters import filter_events_with_audit
@@ -52,6 +60,72 @@ def _tz(name: str) -> Any:
         return ZoneInfo(name)
     except Exception:
         return TZ
+
+
+def _resolve_bundler_storage(db: TacitDB) -> tuple[Path, ObjectStore, LedgerChain]:
+    """Resolve bundles, objects, and ledger directories consistently with ``db.path``."""
+    db_parent = Path(db.path).expanduser().resolve().parent
+    tacit_home = get_tacit_home()
+    if db_parent == tacit_home:
+        return (
+            get_bundles_dir(),
+            ObjectStore(get_objects_dir()),
+            LedgerChain(get_ledger_dir()),
+        )
+    return (
+        db_parent / "bundles",
+        ObjectStore(db_parent / "objects"),
+        LedgerChain(db_parent / "ledger"),
+    )
+
+
+def _plan_day_ledger_revision(
+    db: TacitDB,
+    *,
+    day: str,
+    today_str: str,
+    seal_after_days: int,
+    day_root_hex: str,
+    default_op: str,
+    current_event_ids: set[str],
+) -> tuple[str, str, bool, bool, dict[str, Any]]:
+    """Compute ``(state, op, should_record, commit_ledger_entry, diff_summary)`` for ``day``."""
+    latest_rev = db.get_latest_bundle_revision(day)
+    current_state = str(latest_rev["state"]) if latest_rev is not None else ""
+    parent_rev_id = (
+        str(latest_rev["rev_id"])
+        if (latest_rev is not None and str(latest_rev.get("op") or "") != "purge")
+        else ""
+    )
+
+    if current_state == "purged":
+        return "purged", "purge", False, False, {}
+
+    if latest_rev is not None and str(latest_rev["rev_id"]) == day_root_hex:
+        state = current_state or compute_day_state(day, today_str, seal_after_days, "")
+        return state, str(latest_rev.get("op") or default_op), False, False, {}
+
+    if current_state in {"sealed", "amended"}:
+        prev_ids = {row["event_id"] for row in db.get_event_digests(parent_rev_id)} if parent_rev_id else set()
+        diff_summary = {
+            "prior_root": parent_rev_id,
+            "changed": bool(parent_rev_id and parent_rev_id != day_root_hex),
+            "added": len(current_event_ids - prev_ids),
+            "removed": len(prev_ids - current_event_ids),
+        }
+        return "amended", "amend", True, True, diff_summary
+
+    computed_state = compute_day_state(day, today_str, seal_after_days, current_state)
+    diff_summary = (
+        {"prior_root": parent_rev_id, "changed": bool(parent_rev_id != day_root_hex)}
+        if parent_rev_id
+        else {}
+    )
+    if computed_state == "sealed":
+        return "sealed", "seal", True, True, diff_summary
+    if computed_state == "open":
+        return "open", default_op, True, False, diff_summary
+    return "settling", default_op, True, False, diff_summary
 
 
 def _write_private_json(path: Path, payload: Any) -> None:
@@ -339,10 +413,13 @@ class SubstrateBundler:
         start = (now - timedelta(days=max(0, days - 1))).replace(hour=0, minute=0, second=0, microsecond=0)
         home_dir = (home if home is not None else Path.home()).expanduser()
         self_repo = repo_root if repo_root is not None else get_repo_root()
-        bundles_root = get_bundles_dir()
+        bundles_root, objects_store, ledger_chain = _resolve_bundler_storage(self.db)
         inbox_dir = get_inbox_dir()
         inbox_dir.mkdir(parents=True, exist_ok=True)
         bundles_root.mkdir(parents=True, exist_ok=True)
+        today_str = now.strftime("%Y-%m-%d")
+
+        event_bus.publish("scan.progress", {"stage": "collect_stage1", "pct": 10})
 
         base_ctx = CollectorContext(
             config=self.config,
@@ -390,6 +467,7 @@ class SubstrateBundler:
             statuses.append(st)
 
         # Stage 2: Auto-discover active repos from Stage 1 cwds + workspace_parents, then collect Tier A proofs.
+        event_bus.publish("scan.progress", {"stage": "collect_stage2", "pct": 40})
         sources_info = discover_project_roots(
             self.config,
             raw_events,
@@ -444,6 +522,7 @@ class SubstrateBundler:
             cursor_d += timedelta(days=1)
 
         # Stage 3: Silent collection-layer filtering with audit trail + redaction.
+        event_bus.publish("scan.progress", {"stage": "filter", "pct": 65})
         clean_events, dropped_rows, filter_stats = filter_events_with_audit(
             raw_events,
             self.config,
@@ -483,6 +562,7 @@ class SubstrateBundler:
         }
         updated_iso = iso(now)
         manifests: list[dict[str, Any]] = []
+        event_bus.publish("scan.progress", {"stage": "bundle", "pct": 80})
 
         for day in sorted(by_day.keys(), reverse=True):
             day_evs = sorted(by_day[day], key=lambda e: e.occurred_at)
@@ -531,11 +611,32 @@ class SubstrateBundler:
             excluded_count = sum(1 for r in all_capped if r.get("curation") == "exclude")
             spectrum, flow_minutes = _compute_spectrum(active_evs, tz, tracks=self.config.tracks)
             bundle_sha256 = _compute_bundle_sha256(day, proofs_capped, decisions_capped, open_leads_capped)
+            tiers = {"A": proofs_capped, "B": decisions_capped, "C": open_leads_capped}
+            day_root_hex = compute_day_root(day, tiers, day_curation, filtered_capped)
+            current_event_ids = {
+                str(r.get("event_id") or "")
+                for r in (*proofs_capped, *decisions_capped, *open_leads_capped, *filtered_capped)
+                if isinstance(r, dict) and r.get("event_id")
+            }
+            existing_rev = self.db.get_latest_bundle_revision(day)
+            default_op = "build" if existing_rev is None else "rebuild"
+            ledger_state, rev_op, should_record, commit_entry, diff_summary = _plan_day_ledger_revision(
+                self.db,
+                day=day,
+                today_str=today_str,
+                seal_after_days=self.config.ledger.seal_after_days,
+                day_root_hex=day_root_hex,
+                default_op=default_op,
+                current_event_ids=current_event_ids,
+            )
 
             manifest = {
                 "schema": "TacitBundleV2",
+                "schema_version": 3,
                 "day": day,
                 "bundle_sha256": bundle_sha256,
+                "day_root": day_root_hex,
+                "ledger_state": ledger_state,
                 "tier_a_count": len(proofs),
                 "tier_b_count": len(decisions),
                 "tier_c_count": len(open_leads),
@@ -561,9 +662,33 @@ class SubstrateBundler:
             _write_private_json(day_dir / "coverage.json", coverage_summary)
 
             self.db.upsert_substrate_bundle(day, bundle_sha256, manifest, updated_iso)
+            ledger_counts = {
+                "A": len(proofs_capped),
+                "B": len(decisions_capped),
+                "C": len(open_leads_capped),
+                "filtered": len(filtered_capped),
+            }
+            if should_record:
+                record_bundle_revision(
+                    self.db,
+                    day=day,
+                    day_root_hex=day_root_hex,
+                    op=rev_op,
+                    state=ledger_state,
+                    counts=ledger_counts,
+                    diff_summary=diff_summary,
+                    tiers=tiers,
+                    filtered_records=filtered_capped,
+                    objects=objects_store,
+                    chain=ledger_chain,
+                    cfg=self.config.ledger,
+                    commit_ledger_entry=commit_entry,
+                )
+            event_bus.publish("substrate.updated", {"day": day, "counts": ledger_counts})
             manifests.append(manifest)
 
         self.db.set_meta("last_substrate_scan_at", updated_iso, updated_iso)
+        event_bus.publish("scan.progress", {"stage": "done", "pct": 100})
         elapsed = round(time.monotonic() - t0, 3)
         return {
             "days": days,
@@ -588,8 +713,10 @@ class SubstrateBundler:
             raise ValueError(f"Invalid YYYY-MM-DD day: {day!r}")
 
         tz = _tz(self.config.timezone)
-        updated_iso = iso(datetime.now(tz))
-        bundles_root = get_bundles_dir()
+        now = datetime.now(tz)
+        updated_iso = iso(now)
+        today_str = now.strftime("%Y-%m-%d")
+        bundles_root, objects_store, ledger_chain = _resolve_bundler_storage(self.db)
         day_dir = bundles_root / clean_day
 
         existing_manifest = (
@@ -734,11 +861,30 @@ class SubstrateBundler:
 
         spectrum, flow_minutes = _compute_spectrum(active_evs, tz, tracks=self.config.tracks)
         bundle_sha256 = _compute_bundle_sha256(clean_day, proofs_capped, decisions_capped, open_leads_capped)
+        tiers = {"A": proofs_capped, "B": decisions_capped, "C": open_leads_capped}
+        day_root_hex = compute_day_root(clean_day, tiers, day_curation, filtered_capped)
+        current_event_ids = {
+            str(r.get("event_id") or "")
+            for r in (*proofs_capped, *decisions_capped, *open_leads_capped, *filtered_capped)
+            if isinstance(r, dict) and r.get("event_id")
+        }
+        ledger_state, rev_op, should_record, commit_entry, diff_summary = _plan_day_ledger_revision(
+            self.db,
+            day=clean_day,
+            today_str=today_str,
+            seal_after_days=self.config.ledger.seal_after_days,
+            day_root_hex=day_root_hex,
+            default_op="curate",
+            current_event_ids=current_event_ids,
+        )
 
         manifest = {
             "schema": "TacitBundleV2",
+            "schema_version": 3,
             "day": clean_day,
             "bundle_sha256": bundle_sha256,
+            "day_root": day_root_hex,
+            "ledger_state": ledger_state,
             "tier_a_count": len(proofs),
             "tier_b_count": len(decisions),
             "tier_c_count": len(open_leads),
@@ -764,4 +910,27 @@ class SubstrateBundler:
             _write_private_json(day_dir / "coverage.json", existing_coverage)
 
         self.db.upsert_substrate_bundle(clean_day, bundle_sha256, manifest, updated_iso)
+        ledger_counts = {
+            "A": len(proofs_capped),
+            "B": len(decisions_capped),
+            "C": len(open_leads_capped),
+            "filtered": len(filtered_capped),
+        }
+        if should_record:
+            record_bundle_revision(
+                self.db,
+                day=clean_day,
+                day_root_hex=day_root_hex,
+                op=rev_op,
+                state=ledger_state,
+                counts=ledger_counts,
+                diff_summary=diff_summary,
+                tiers=tiers,
+                filtered_records=filtered_capped,
+                objects=objects_store,
+                chain=ledger_chain,
+                cfg=self.config.ledger,
+                commit_ledger_entry=commit_entry,
+            )
+        event_bus.publish("substrate.updated", {"day": clean_day, "counts": ledger_counts})
         return manifest

@@ -1,0 +1,20 @@
+{
+  "schema": "TacitReplayBaselineV1",
+  "regression_threshold": 0.05,
+  "cases": {
+    "case-01-pool": {
+      "prompt_digest": "53d82b139fcf7915a9892c90163e91cd1a01debe7d80a913d62427c8f47e4279",
+      "status": "pass",
+      "coverage": 1.0,
+      "invalid_evidence": 0,
+      "must_mention_hit_rate": 1.0
+    },
+    "case-02-fts": {
+      "prompt_digest": "edfb7b4bcd4a8981c0581c3d517e3f087b0fd7a2d8fb6a6fb6f2a240ad7e2fef",
+      "status": "pass",
+      "coverage": 1.0,
+      "invalid_evidence": 0,
+      "must_mention_hit_rate": 1.0
+    }
+  }
+}

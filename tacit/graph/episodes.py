@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterable
 
 from tacit.core.schemas import DeadEndBranch, IntentEpisode, TraceEvent
+from tacit.knowledge.project_key import normalize_project_key as _shared_normalize_project_key
 
 STANDALONE_KINDS = frozenset({"git_commit", "experiment_result", "meeting_decision"})
 LOW_SIGNAL_NOISE_KINDS = frozenset({"focus_snapshot", "tool_call"})
@@ -157,6 +158,9 @@ def normalize_project_display(raw_project: str, cwd: str = "", source: str = "")
 def normalize_project_key(project: str) -> str:
     """Canonical lowercase lookup key for grouping projects across days and sources."""
     display = normalize_project_display(project)
+    shared = _shared_normalize_project_key(display)
+    if shared:
+        return shared
     return re.sub(r"\s+", " ", display.strip()).lower()
 
 

@@ -91,6 +91,7 @@ def _sample_folio_payload(day: str, title: str = "接口压测封盘", *, englis
                     "pivot": "Added bounded semaphore pool",
                     "outcome": "18ms p99 with zero drops",
                     "proofFile": "bench.json",
+                    "evidenceIds": ["p-star"],
                     "narrative": [
                         "Initial load replay saturated worker threads and delayed shutdown hooks.",
                         "After enforcing bounded concurrency, p99 dropped to 18ms across 5,000 requests.",

@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from tacit import __version__ as TACIT_VERSION
+from tacit import __version__ as _TACIT_VERSION
 from tacit.core.config import (
     PrivacyExclusionWindow,
     TacitConfig,
@@ -221,7 +222,7 @@ def create_app(db_path: Path | None = None, serve_static: bool = True) -> FastAP
 
     app = FastAPI(
         title="Tacit OS API",
-        version="2.1.0",
+        version=_TACIT_VERSION,
         description="Local-first Personal Daily Folio Time Machine & Standalone Raw Substrate",
         lifespan=lifespan,
     )

@@ -306,7 +306,8 @@ async def test_compiler_openai_compatible_and_v2_state(isolated_home: Path) -> N
     st = client.get("/api/v2/state")
     assert st.status_code == 200
     body = st.json()
-    assert body["version"] == "2.1.0"
+    from tacit import __version__
+    assert body["version"] == __version__
     assert len(body["folios"]) == 1
     assert body["gateway"]["has_api_key"] is True
     assert "sk-mock-openai-key" not in json.dumps(body)

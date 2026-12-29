@@ -1,23 +1,42 @@
-"""Zero-bloat, strictly read-only MCP JSON-RPC 2.0 stdio server for Tacit."""
+"""Official FastMCP stdio server for Tacit with 8 read-only tools and 3 guarded write tools."""
 
 from __future__ import annotations
 
-import json
 import sys
+import threading
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import mcp.types as mcp_types
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from tacit import __version__ as TACIT_VERSION
+from tacit.core.config import load_config
 from tacit.core.db import TacitDB
+from tacit.core.schemas import TraceEvent
 from tacit.graph.context_restore import build_morning_capsule
 from tacit.graph.episodes import normalize_project_key
+from tacit.knowledge.semantic import SemanticIndex
+from tacit.knowledge.store import KnowledgeStore, VALID_KINDS, VALID_VERDICTS
+from tacit.security.guardrails import TZ, iso, make_event_id, redact
+from tacit.substrate.bundler import SubstrateBundler
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_PROTOCOL_VERSION: str = str(getattr(mcp_types, "LATEST_PROTOCOL_VERSION", "2025-03-26"))
 SERVER_NAME = "tacit-mcp"
 SERVER_VERSION = TACIT_VERSION
 
 _MAX_LIMIT = 100
+_MAX_WRITE_TITLE_CHARS = 80
+_MAX_WRITE_BODY_CHARS = 600
+_MAX_WRITE_HINT_CHARS = 240
+_MAX_WRITE_PROJECT_CHARS = 80
+_VALID_NOTE_TIERS = frozenset({"A", "B", "C"})
 
-TOOL_DEFINITIONS: list[dict[str, Any]] = [
+READ_ONLY_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "tacit_search_dark_knowledge",
         "description": (
@@ -196,6 +215,140 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+WRITE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "tacit_record_knowledge",
+        "description": (
+            "Record a redacted candidate knowledge item (dead_end, invariant, decision, "
+            "or open_loop) for human review. Never auto-promoted or hook-injected."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["dead_end", "invariant", "decision", "open_loop"],
+                    "description": "Knowledge item kind.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Concise title (redacted and capped at 80 chars).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Supporting detail (redacted and capped at 600 chars).",
+                    "default": "",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional project name or path.",
+                    "default": "",
+                },
+                "evidence_hint": {
+                    "type": "string",
+                    "description": "Optional short pointer to logs, commits, or files.",
+                    "default": "",
+                },
+            },
+            "required": ["kind", "title"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "tacit_feedback",
+        "description": (
+            "Record agent feedback verdict (helpful, not_applicable, outdated, wrong) "
+            "on an existing knowledge item without auto-falsifying it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "item_id": {
+                    "type": "string",
+                    "description": "Target knowledge item ID.",
+                },
+                "verdict": {
+                    "type": "string",
+                    "enum": ["helpful", "not_applicable", "outdated", "wrong"],
+                    "description": "Feedback verdict.",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional short rationale (redacted and capped at 600 chars).",
+                    "default": "",
+                },
+            },
+            "required": ["item_id", "verdict"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "tacit_log_note",
+        "description": (
+            "Append a redacted manual note TraceEvent into today's live substrate bundle."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Note body (redacted and capped at 600 chars).",
+                },
+                "project": {
+                    "type": "string",
+                    "description": "Optional project tag (defaults to 'general').",
+                    "default": "general",
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["A", "B", "C"],
+                    "description": "Bundle evidence tier (defaults to 'B').",
+                    "default": "B",
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = READ_ONLY_TOOL_DEFINITIONS + WRITE_TOOL_DEFINITIONS
+
+_TOOL_DESC_BY_NAME: dict[str, str] = {
+    entry["name"]: str(entry["description"]) for entry in TOOL_DEFINITIONS
+}
+
+
+class _WriteBudget:
+    """Thread-safe counter enforcing cfg.mcp.max_writes_per_session."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.count = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self.count = 0
+
+    @property
+    def lock(self) -> threading.Lock:
+        return self._lock
+
+
+_PROCESS_WRITE_BUDGET = _WriteBudget()
+
+
+def reset_write_counter() -> None:
+    """Reset the process-wide MCP session write counter."""
+    _PROCESS_WRITE_BUDGET.reset()
+
+
+def _clean_client_name(client_name: str) -> str:
+    cleaned = redact((client_name or "").strip())
+    if cleaned.lower().startswith("agent:"):
+        cleaned = cleaned[6:].strip()
+    return cleaned[:64] or "mcp-client"
+
 
 def _check_allowed_args(args: dict[str, Any], allowed: set[str]) -> None:
     extra = sorted(set(args.keys()) - allowed)
@@ -246,15 +399,71 @@ def _matches_project(candidate: str, filter_project: str) -> bool:
     return filter_project.lower() in candidate.lower()
 
 
+def _resolve_tz(name: str) -> Any:
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return TZ
+
+
 def _tool_search_dark_knowledge(args: dict[str, Any], db: TacitDB) -> dict[str, Any]:
     _check_allowed_args(args, {"query", "limit"})
     query = _read_str(args, "query", required=True)
     limit = _read_limit(args, default=10)
-    hits = db.search_fts(query, limit=limit)
+
+    store = KnowledgeStore(db)
+    k_page = store.list_items(status="active", q=query, limit=limit)
+    k_items: list[dict[str, Any]] = list(k_page["items"])
+    k_fts_ids = [str(it["item_id"]) for it in k_items]
+    k_by_id = {str(it["item_id"]): it for it in k_items}
+    fused_scores: dict[str, float] = {}
+
+    try:
+        sem = SemanticIndex(db)
+        if sem.is_available().get("enabled"):
+            fused = sem.hybrid_search(query, k_fts_ids, limit=limit)
+            if fused:
+                ordered: list[dict[str, Any]] = []
+                for kid, score in fused:
+                    fused_scores[kid] = float(score)
+                    item = k_by_id.get(kid)
+                    if item is None:
+                        fetched = store.get_item(kid)
+                        if fetched and fetched.get("status") == "active":
+                            item = fetched
+                            k_by_id[kid] = fetched
+                    if item is not None:
+                        ordered.append(item)
+                k_items = ordered
+    except Exception:
+        pass
+
+    hits: list[dict[str, Any]] = []
+    for it in k_items[:limit]:
+        item_id = str(it["item_id"])
+        hits.append(
+            {
+                "entity_type": "knowledge_item",
+                "id": item_id,
+                "title": str(it["title"]),
+                "snippet": str(it.get("body") or it["title"])[:240],
+                "source": str(it["kind"]),
+                "day": str(it.get("valid_from") or it.get("recorded_at") or "")[:10],
+                "project": str(it["project"]),
+                "score": round(fused_scores.get(item_id, 1.0), 6),
+                "occurred_at": str(it.get("updated_at") or it.get("recorded_at") or ""),
+            }
+        )
+
+    if len(hits) < limit:
+        remaining = limit - len(hits)
+        fts_hits = db.search_fts(query, limit=remaining)
+        hits.extend(hit.model_dump() for hit in fts_hits)
+
     return {
         "query": query,
-        "count": len(hits),
-        "hits": [hit.model_dump() for hit in hits],
+        "count": len(hits[:limit]),
+        "hits": hits[:limit],
     }
 
 
@@ -266,17 +475,58 @@ def _tool_query_dead_ends(args: dict[str, Any], db: TacitDB) -> dict[str, Any]:
     terms = query.lower().split()
 
     dead_ends: list[dict[str, Any]] = []
+    seen_knowledge: set[tuple[str, str]] = set()
+    store = KnowledgeStore(db)
+    for it in store.list_items(status="active", kind="dead_end", limit=200)["items"]:
+        it_proj = str(it.get("project") or "")
+        if not _matches_project(it_proj, project):
+            continue
+        title = str(it.get("title") or "")
+        body = str(it.get("body") or "")
+        triggers = str(it.get("trigger_terms") or "")
+        if terms:
+            haystack = " ".join([title, body, triggers, it_proj]).lower()
+            if not all(term in haystack for term in terms):
+                continue
+        dedup_k = (normalize_project_key(it_proj), title.strip().lower())
+        if dedup_k in seen_knowledge:
+            continue
+        seen_knowledge.add(dedup_k)
+        dead_ends.append(
+            {
+                "hypothesis": title,
+                "failure_signal": body,
+                "why_falsified": "",
+                "anchor_event_ids": list(it.get("evidence_ids") or []),
+                "episode_id": "",
+                "item_id": str(it["item_id"]),
+                "source_type": "knowledge_item",
+                "project": it_proj,
+                "day": str(it.get("valid_from") or it.get("recorded_at") or "")[:10],
+            }
+        )
+        if len(dead_ends) >= limit:
+            return {
+                "project": project,
+                "query": query,
+                "count": len(dead_ends),
+                "dead_ends": dead_ends,
+            }
+
     seen_within_episode: set[tuple[str, str, str]] = set()
     for ep in db.get_episodes(limit=500):
         if not _matches_project(ep.project, project):
             continue
         for de in ep.dead_ends:
-            dedup_key = (
+            ep_dedup = (
                 ep.episode_id,
                 de.hypothesis.strip().lower(),
                 de.failure_signal.strip().lower(),
             )
-            if dedup_key in seen_within_episode:
+            if ep_dedup in seen_within_episode:
+                continue
+            k_dedup = (normalize_project_key(ep.project), de.hypothesis.strip().lower())
+            if k_dedup in seen_knowledge:
                 continue
             if terms:
                 haystack = " ".join(
@@ -284,7 +534,7 @@ def _tool_query_dead_ends(args: dict[str, Any], db: TacitDB) -> dict[str, Any]:
                 ).lower()
                 if not all(term in haystack for term in terms):
                     continue
-            seen_within_episode.add(dedup_key)
+            seen_within_episode.add(ep_dedup)
             dead_ends.append(
                 {
                     "hypothesis": de.hypothesis,
@@ -327,7 +577,44 @@ def _tool_list_project_invariants(args: dict[str, Any], db: TacitDB) -> dict[str
     limit = _read_limit(args, default=20)
 
     items: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen_texts: set[tuple[str, str]] = set()
+    seen_typed: set[tuple[str, str, str]] = set()
+
+    store = KnowledgeStore(db)
+    for it in store.list_items(status="active", kind="invariant", limit=200)["items"]:
+        it_proj = str(it.get("project") or "")
+        if not _matches_project(it_proj, project):
+            continue
+        title = str(it.get("title") or "").strip()
+        invariant = str(it.get("body") or title).strip()
+        if not invariant:
+            continue
+        proj_key = normalize_project_key(it_proj)
+        text_key = (proj_key, invariant.lower())
+        title_key = (proj_key, title.lower())
+        if text_key in seen_texts:
+            continue
+        seen_texts.add(text_key)
+        if title:
+            seen_texts.add(title_key)
+        items.append(
+            {
+                "source_type": "knowledge_item",
+                "id": str(it["item_id"]),
+                "project": it_proj,
+                "day": str(it.get("valid_from") or it.get("recorded_at") or "")[:10],
+                "title": title,
+                "invariant": invariant,
+                "confidence": float(it.get("confidence", 0.5)),
+                "anchor_event_ids": list(it.get("evidence_ids") or []),
+            }
+        )
+        if len(items) >= limit:
+            return {
+                "project": project,
+                "count": len(items),
+                "invariants": items,
+            }
 
     for prop in db.get_proposals(status="accepted", proposal_type="skill", limit=200):
         if not _matches_project(prop.project, project):
@@ -335,10 +622,11 @@ def _tool_list_project_invariants(args: dict[str, Any], db: TacitDB) -> dict[str
         invariant = (prop.sharp_claim or prop.title).strip()
         if not invariant:
             continue
+        proj_key = normalize_project_key(prop.project)
         key = ("skill_proposal", prop.project.strip().lower(), invariant.lower())
-        if key in seen:
+        if key in seen_typed or (proj_key, invariant.lower()) in seen_texts:
             continue
-        seen.add(key)
+        seen_typed.add(key)
         items.append(
             {
                 "source_type": "skill_proposal",
@@ -362,10 +650,11 @@ def _tool_list_project_invariants(args: dict[str, Any], db: TacitDB) -> dict[str
             invariant = ep.invariant_learned.strip()
             if not invariant:
                 continue
+            proj_key = normalize_project_key(ep.project)
             key = ("episode", ep.project.strip().lower(), invariant.lower())
-            if key in seen:
+            if key in seen_typed or (proj_key, invariant.lower()) in seen_texts:
                 continue
-            seen.add(key)
+            seen_typed.add(key)
             items.append(
                 {
                     "source_type": "episode",
@@ -500,7 +789,160 @@ def _tool_get_tomorrows_baton(args: dict[str, Any], db: TacitDB) -> dict[str, An
     }
 
 
-_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], TacitDB], dict[str, Any]]] = {
+def _assert_write_enabled(cfg: Any, budget: _WriteBudget) -> None:
+    if not cfg.mcp.write_enabled:
+        raise PermissionError("MCP write tools are disabled by config (mcp.write_enabled=false).")
+    if budget.count >= int(cfg.mcp.max_writes_per_session):
+        raise PermissionError(
+            f"MCP session write cap reached ({cfg.mcp.max_writes_per_session})."
+        )
+
+
+def _tool_record_knowledge(
+    args: dict[str, Any],
+    db: TacitDB,
+    *,
+    client_name: str,
+    write_budget: _WriteBudget,
+) -> dict[str, Any]:
+    _check_allowed_args(args, {"kind", "title", "body", "project", "evidence_hint"})
+    clean_kind = _read_str(args, "kind", required=True).lower()
+    if clean_kind not in VALID_KINDS:
+        raise ValueError(f"Unsupported knowledge kind: {clean_kind!r}")
+    raw_title = _read_str(args, "title", required=True)
+    clean_title = redact(raw_title).strip()[:_MAX_WRITE_TITLE_CHARS]
+    if not clean_title:
+        raise ValueError("Argument 'title' must be a non-empty string")
+    clean_body = redact(_read_str(args, "body")).strip()[:_MAX_WRITE_BODY_CHARS]
+    clean_project = redact(_read_str(args, "project")).strip()[:_MAX_WRITE_PROJECT_CHARS]
+    clean_hint = redact(_read_str(args, "evidence_hint")).strip()[:_MAX_WRITE_HINT_CHARS]
+    actor = f"agent:{_clean_client_name(client_name)}"
+
+    with write_budget.lock:
+        cfg = load_config()
+        _assert_write_enabled(cfg, write_budget)
+        store = KnowledgeStore(db)
+        item, action = store.create_or_merge_item(
+            kind=clean_kind,
+            title=clean_title,
+            body=clean_body,
+            project=clean_project,
+            status="candidate",
+            origin="agent",
+            origin_ref=clean_hint,
+            actor=actor,
+            auto_promote=False,
+        )
+        write_budget.count += 1
+
+    return {
+        "item_id": str(item["item_id"]),
+        "status": str(item["status"]),
+        "action": action,
+    }
+
+
+def _tool_feedback(
+    args: dict[str, Any],
+    db: TacitDB,
+    *,
+    client_name: str,
+    write_budget: _WriteBudget,
+) -> dict[str, Any]:
+    _check_allowed_args(args, {"item_id", "verdict", "note"})
+    item_id = _read_str(args, "item_id", required=True)
+    verdict = _read_str(args, "verdict", required=True).lower()
+    if verdict not in VALID_VERDICTS:
+        raise ValueError(f"Unsupported feedback verdict: {verdict!r}")
+    clean_note = redact(_read_str(args, "note")).strip()[:_MAX_WRITE_BODY_CHARS]
+    actor = f"agent:{_clean_client_name(client_name)}"
+
+    with write_budget.lock:
+        cfg = load_config()
+        _assert_write_enabled(cfg, write_budget)
+        store = KnowledgeStore(db)
+        updated = store.record_feedback(item_id, verdict, note=clean_note, actor=actor)
+        if updated is None:
+            raise LookupError(f"Knowledge item not found: {item_id}")
+        write_budget.count += 1
+
+    stats = updated.get("stats") or {}
+    return {
+        "item_id": str(updated["item_id"]),
+        "verdict": verdict,
+        "stats": stats,
+        "needs_review": bool(stats.get("needs_review", False)),
+    }
+
+
+def _tool_log_note(
+    args: dict[str, Any],
+    db: TacitDB,
+    *,
+    client_name: str,
+    write_budget: _WriteBudget,
+) -> dict[str, Any]:
+    _check_allowed_args(args, {"text", "project", "tier"})
+    raw_text = _read_str(args, "text", required=True)
+    redacted_text = redact(raw_text).strip()
+    if not redacted_text:
+        raise ValueError("Argument 'text' must be a non-empty string")
+    clean_text = redacted_text[:_MAX_WRITE_BODY_CHARS]
+    clean_project = (
+        redact(_read_str(args, "project", default="general")).strip()[:_MAX_WRITE_PROJECT_CHARS]
+        or "general"
+    )
+    clean_tier = _read_str(args, "tier", default="B").upper()
+    if clean_tier not in _VALID_NOTE_TIERS:
+        raise ValueError(f"Argument 'tier' must be one of A, B, C (got {clean_tier!r})")
+    clean_client = _clean_client_name(client_name)
+
+    with write_budget.lock:
+        cfg = load_config()
+        _assert_write_enabled(cfg, write_budget)
+        tz = _resolve_tz(cfg.timezone)
+        now_dt = datetime.now(tz)
+        ev_day = now_dt.strftime("%Y-%m-%d")
+        occ_iso = iso(now_dt)
+        event_id = make_event_id("ingest", f"{occ_iso}:{uuid4().hex[:8]}", "user_note", clean_text)
+        ev = TraceEvent(
+            event_id=event_id,
+            source="ingest",
+            kind="user_note",
+            occurred_at=occ_iso,
+            day=ev_day,
+            thread_id=f"ingest:{ev_day}",
+            project=clean_project,
+            cwd="",
+            title=clean_text.splitlines()[0][:_MAX_WRITE_TITLE_CHARS],
+            role="user",
+            excerpt=clean_text,
+            source_ref=f"mcp:{clean_client}",
+            time_basis="event_timestamp",
+            is_error=False,
+            truncated=len(redacted_text) > _MAX_WRITE_BODY_CHARS,
+            metadata={
+                "tier": clean_tier,
+                "manual_ingest": True,
+                "origin": "mcp",
+                "actor": f"agent:{clean_client}",
+            },
+        )
+        db.upsert_events([ev])
+        manifest = SubstrateBundler(db=db, config=cfg).refresh_single_day_bundle(ev_day)
+        write_budget.count += 1
+
+    return {
+        "ok": True,
+        "event_id": event_id,
+        "day": ev_day,
+        "project": clean_project,
+        "tier": clean_tier,
+        "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
+    }
+
+
+_READ_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], TacitDB], dict[str, Any]]] = {
     "tacit_search_dark_knowledge": _tool_search_dark_knowledge,
     "tacit_query_dead_ends": _tool_query_dead_ends,
     "tacit_get_morning_reentry": _tool_get_morning_reentry,
@@ -511,117 +953,206 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], TacitDB], dict[str, Any]]] =
     "tacit_get_tomorrows_baton": _tool_get_tomorrows_baton,
 }
 
-
-def _rpc_error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {
-        "jsonrpc": "2.0",
-        "id": msg_id,
-        "error": {"code": code, "message": message},
-    }
+_WRITE_TOOL_HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
+    "tacit_record_knowledge": _tool_record_knowledge,
+    "tacit_feedback": _tool_feedback,
+    "tacit_log_note": _tool_log_note,
+}
 
 
-def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
-    return {
-        "content": [
-            {
-                "type": "text",
-                "text": json.dumps(payload, ensure_ascii=False),
-            }
-        ],
-        "isError": is_error,
-    }
+def dispatch_tool(
+    name: str,
+    args: dict[str, Any] | None,
+    db: TacitDB,
+    *,
+    client_name: str = "mcp-client",
+    write_budget: _WriteBudget | None = None,
+) -> dict[str, Any]:
+    """Invoke a Tacit MCP tool directly against a TacitDB instance."""
+    clean_name = (name or "").strip()
+    raw_args = {} if args is None else args
+    if not isinstance(raw_args, dict):
+        raise ValueError("Tool arguments must be a dictionary")
+
+    read_handler = _READ_TOOL_HANDLERS.get(clean_name)
+    if read_handler is not None:
+        return read_handler(raw_args, db)
+
+    write_handler = _WRITE_TOOL_HANDLERS.get(clean_name)
+    if write_handler is not None:
+        return write_handler(
+            raw_args,
+            db,
+            client_name=client_name,
+            write_budget=write_budget if write_budget is not None else _PROCESS_WRITE_BUDGET,
+        )
+
+    raise LookupError(f"Unknown tool: {clean_name}")
 
 
-def handle_rpc_message(msg: dict[str, Any], db: TacitDB) -> dict[str, Any] | None:
-    """Process a single JSON-RPC 2.0 MCP message against a TacitDB instance."""
-    if not isinstance(msg, dict):
-        return _rpc_error(None, -32600, "Invalid Request: expected JSON object")
+def create_mcp_server(
+    db_path: str | Path | None = None,
+    client_name: str = "mcp-client",
+    *,
+    db: TacitDB | None = None,
+) -> FastMCP:
+    """Create a FastMCP server exposing Tacit's 8 read-only and 3 guarded write tools."""
+    target_db = db if db is not None else TacitDB(db_path)
+    clean_client = _clean_client_name(client_name)
+    session_budget = _WriteBudget()
+    read_annotations = mcp_types.ToolAnnotations(readOnlyHint=True, destructiveHint=False)
+    write_annotations = mcp_types.ToolAnnotations(readOnlyHint=False, destructiveHint=False)
 
-    msg_id = msg.get("id")
-    if "jsonrpc" in msg and msg["jsonrpc"] != "2.0":
-        return _rpc_error(msg_id, -32600, "Invalid Request: jsonrpc must be '2.0'")
+    mcp = FastMCP(SERVER_NAME, log_level="WARNING")
 
-    method = msg.get("method")
-    if not isinstance(method, str) or not method:
-        return _rpc_error(msg_id, -32600, "Invalid Request: method must be a non-empty string")
-
-    if method == "notifications/initialized":
-        return None
-    if method.startswith("notifications/") and "id" not in msg:
-        return None
-
-    params = msg.get("params")
-    if params is not None and not isinstance(params, dict):
-        return _rpc_error(msg_id, -32602, "Invalid params: expected object")
-    params_dict: dict[str, Any] = params if params is not None else {}
-
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                },
-            },
-        }
-
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-
-    if method == "tools/list":
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": {"tools": TOOL_DEFINITIONS},
-        }
-
-    if method == "tools/call":
-        name = params_dict.get("name")
-        if not isinstance(name, str) or not name.strip():
-            return _rpc_error(msg_id, -32602, "Invalid params: 'name' must be a non-empty string")
-        raw_args = params_dict.get("arguments", {})
-        if raw_args is None:
-            raw_args = {}
-        if not isinstance(raw_args, dict):
-            return _rpc_error(msg_id, -32602, "Invalid params: 'arguments' must be an object")
-
-        handler = _TOOL_HANDLERS.get(name)
-        if handler is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": _tool_result({"error": f"Unknown tool: {name}"}, is_error=True),
-            }
-
+    def _exec(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
         try:
-            payload = handler(raw_args, db)
-        except (ValueError, LookupError) as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": _tool_result({"error": str(exc)}, is_error=True),
-            }
-        except Exception as exc:
-            print(f"[tacit-mcp] tool error in {name}: {exc}", file=sys.stderr, flush=True)
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": _tool_result({"error": f"Tool execution failed: {exc}"}, is_error=True),
-            }
+            return dispatch_tool(
+                tool_name,
+                tool_args,
+                target_db,
+                client_name=clean_client,
+                write_budget=session_budget,
+            )
+        except (ValueError, LookupError, PermissionError) as exc:
+            raise ToolError(str(exc)) from exc
 
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "result": _tool_result(payload, is_error=False),
-        }
+    @mcp.tool(
+        name="tacit_search_dark_knowledge",
+        description=_TOOL_DESC_BY_NAME["tacit_search_dark_knowledge"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_search_dark_knowledge(query: str, limit: int = 10) -> dict[str, Any]:
+        return _exec("tacit_search_dark_knowledge", {"query": query, "limit": limit})
 
-    if "id" not in msg:
-        return None
-    return _rpc_error(msg_id, -32601, f"Method not found: {method}")
+    @mcp.tool(
+        name="tacit_query_dead_ends",
+        description=_TOOL_DESC_BY_NAME["tacit_query_dead_ends"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_query_dead_ends(
+        project: str = "", query: str = "", limit: int = 10
+    ) -> dict[str, Any]:
+        return _exec(
+            "tacit_query_dead_ends",
+            {"project": project, "query": query, "limit": limit},
+        )
+
+    @mcp.tool(
+        name="tacit_get_morning_reentry",
+        description=_TOOL_DESC_BY_NAME["tacit_get_morning_reentry"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_get_morning_reentry() -> dict[str, Any]:
+        return _exec("tacit_get_morning_reentry", {})
+
+    @mcp.tool(
+        name="tacit_list_project_invariants",
+        description=_TOOL_DESC_BY_NAME["tacit_list_project_invariants"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_list_project_invariants(project: str = "", limit: int = 20) -> dict[str, Any]:
+        return _exec(
+            "tacit_list_project_invariants",
+            {"project": project, "limit": limit},
+        )
+
+    @mcp.tool(
+        name="tacit_get_episode_context",
+        description=_TOOL_DESC_BY_NAME["tacit_get_episode_context"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_get_episode_context(episode_id: str) -> dict[str, Any]:
+        return _exec("tacit_get_episode_context", {"episode_id": episode_id})
+
+    @mcp.tool(
+        name="tacit_get_latest_folio",
+        description=_TOOL_DESC_BY_NAME["tacit_get_latest_folio"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_get_latest_folio(day: str = "") -> dict[str, Any]:
+        return _exec("tacit_get_latest_folio", {"day": day})
+
+    @mcp.tool(
+        name="tacit_list_tacit_laws",
+        description=_TOOL_DESC_BY_NAME["tacit_list_tacit_laws"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_list_tacit_laws(
+        track: str = "", query: str = "", limit: int = 20
+    ) -> dict[str, Any]:
+        return _exec(
+            "tacit_list_tacit_laws",
+            {"track": track, "query": query, "limit": limit},
+        )
+
+    @mcp.tool(
+        name="tacit_get_tomorrows_baton",
+        description=_TOOL_DESC_BY_NAME["tacit_get_tomorrows_baton"],
+        annotations=read_annotations,
+        structured_output=False,
+    )
+    def tacit_get_tomorrows_baton(day: str = "") -> dict[str, Any]:
+        return _exec("tacit_get_tomorrows_baton", {"day": day})
+
+    @mcp.tool(
+        name="tacit_record_knowledge",
+        description=_TOOL_DESC_BY_NAME["tacit_record_knowledge"],
+        annotations=write_annotations,
+        structured_output=False,
+    )
+    def tacit_record_knowledge(
+        kind: str,
+        title: str,
+        body: str = "",
+        project: str = "",
+        evidence_hint: str = "",
+    ) -> dict[str, Any]:
+        return _exec(
+            "tacit_record_knowledge",
+            {
+                "kind": kind,
+                "title": title,
+                "body": body,
+                "project": project,
+                "evidence_hint": evidence_hint,
+            },
+        )
+
+    @mcp.tool(
+        name="tacit_feedback",
+        description=_TOOL_DESC_BY_NAME["tacit_feedback"],
+        annotations=write_annotations,
+        structured_output=False,
+    )
+    def tacit_feedback(item_id: str, verdict: str, note: str = "") -> dict[str, Any]:
+        return _exec(
+            "tacit_feedback",
+            {"item_id": item_id, "verdict": verdict, "note": note},
+        )
+
+    @mcp.tool(
+        name="tacit_log_note",
+        description=_TOOL_DESC_BY_NAME["tacit_log_note"],
+        annotations=write_annotations,
+        structured_output=False,
+    )
+    def tacit_log_note(
+        text: str, project: str = "general", tier: str = "B"
+    ) -> dict[str, Any]:
+        return _exec(
+            "tacit_log_note",
+            {"text": text, "project": project, "tier": tier},
+        )
+
+    return mcp
 
 
 def build_mcp_config_snippets(python_exe: str | None = None) -> dict[str, Any]:
@@ -657,27 +1188,8 @@ def build_mcp_config_snippets(python_exe: str | None = None) -> dict[str, Any]:
 
 
 def run_stdio_server(db_path: str | None = None) -> None:
-    """Run the MCP JSON-RPC 2.0 server over stdin/stdout (logs go strictly to stderr)."""
-    db = TacitDB(db_path)
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                err = _rpc_error(None, -32700, f"Parse error: {exc.msg}")
-                sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-                continue
-
-            response = handle_rpc_message(msg, db)
-            if response is not None:
-                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
-    except KeyboardInterrupt:
-        print("[tacit-mcp] shutting down", file=sys.stderr, flush=True)
+    """Run the Tacit FastMCP server over stdio (logs go strictly to stderr)."""
+    create_mcp_server(db_path).run(transport="stdio")
 
 
 if __name__ == "__main__":
