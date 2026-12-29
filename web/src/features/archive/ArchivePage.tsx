@@ -23,6 +23,7 @@ import {
 } from "../../lib/dates";
 import { isDemoMode } from "../../demo/flag";
 import { t } from "../../copy";
+import "./archive.css";
 
 const WeeklyReportDialog = React.lazy(() => import("./WeeklyReportDialog"));
 

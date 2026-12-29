@@ -104,6 +104,15 @@ def test_web_dist_assets_complete_and_within_budgets() -> None:
     assert not (web_dir / "tailwind.config.js").exists(), "web/tailwind.config.js must not exist"
     assert not (web_dir / "postcss.config.js").exists(), "web/postcss.config.js must not exist"
 
+    # Guard against lazy-loaded feature stylesheets being silently tree-shaken when bypassing barrel index.ts.
+    dist_css_blob = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(assets_dir.glob("*.css"))
+    )
+    for selector in (".ar-strip-list", ".ar-week-grid", ".ar-rep-body", ".ar-detail-grid"):
+        assert selector in dist_css_blob, (
+            f"Compiled dist CSS is missing archive rule {selector}; ensure lazy entry imports archive.css"
+        )
+
 
 def test_spa_deep_links_return_index_html(isolated_home: Path, tmp_path: Path) -> None:
     _ = isolated_home

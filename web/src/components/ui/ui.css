@@ -84,7 +84,7 @@
   font-weight: 500; cursor: pointer; white-space: nowrap; transition: color var(--dur-fast), border-color var(--dur-fast);
 }
 .ui-tabs--sm .ui-tabs__item { padding: 6px var(--sp-2); font-size: var(--fs-meta); }
-.ui-tabs__item:hover:not(:disabled), .ui-segmented__item:hover:not(:disabled) { color: var(--ink); }
+.ui-tabs__item:hover:not(:disabled), .ui-segmented__item:hover:not(:disabled):not(.is-active) { color: var(--ink); }
 .ui-tabs__item.is-active { color: var(--ink); border-bottom-color: var(--ink); }
 .ui-tabs__item:disabled, .ui-segmented__item:disabled { opacity: 0.45; cursor: not-allowed; }
 .ui-tabs__icon { display: inline-flex; align-items: center; }
@@ -106,7 +106,7 @@
   cursor: pointer; white-space: nowrap; transition: background-color var(--dur-fast), color var(--dur-fast);
 }
 .ui-segmented--sm .ui-segmented__item { height: 24px; padding: 0 var(--sp-2); }
-.ui-segmented__item.is-active { background: var(--ink); color: var(--bg); }
+.ui-segmented__item.is-active, .ui-segmented__item.is-active:hover:not(:disabled) { background: var(--ink); color: var(--bg); }
 .ui-segmented__item.is-active .ui-tabs__badge { background: color-mix(in srgb, var(--bg) 18%, transparent); color: var(--bg); }
 
 /* Form controls */

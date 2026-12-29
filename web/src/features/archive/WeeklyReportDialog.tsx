@@ -20,6 +20,7 @@ import { todayStr } from "../../lib/dates";
 import { downloadTextFile, weekFoliosToMarkdown } from "../../lib/markdown";
 import { isDemoMode } from "../../demo/flag";
 import { t } from "../../copy";
+import "./archive.css";
 
 type ReportTab = "weekly" | "star" | "month" | "quarter";
 

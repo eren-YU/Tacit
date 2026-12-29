@@ -7,6 +7,7 @@ import { diffFolioFields } from "../../lib/diff";
 import { formatClockTime, formatDayZh } from "../../lib/dates";
 import { isDemoMode } from "../../demo/flag";
 import { t } from "../../copy";
+import "./archive.css";
 
 export interface RevisionDrawerProps {
   open: boolean;
