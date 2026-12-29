@@ -3,6 +3,7 @@ import { CampaignRiverView } from "./components/folio/CampaignRiverView";
 import { ChroniclePage } from "./components/folio/ChroniclePage";
 import { CrystallizeModal } from "./components/folio/CrystallizeModal";
 import { EvidenceDrawer } from "./components/folio/EvidenceDrawer";
+import { FirstRunWizardModal } from "./components/folio/FirstRunWizardModal";
 import { FolioStackView } from "./components/folio/FolioStackView";
 import { HistorySearchModal } from "./components/folio/HistorySearchModal";
 import { SettingsPage } from "./components/folio/SettingsPage";
@@ -17,6 +18,7 @@ import {
 import type {
   FolioDayV2,
   FolioTileV2,
+  OnboardingCompleteResponse,
   SettingsSectionId,
   V2StateResponse,
 } from "./types/folio";
@@ -47,6 +49,7 @@ export default function App() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("gateway");
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [crystalOpen, setCrystalOpen] = useState(false);
 
@@ -54,7 +57,7 @@ export default function App() {
   const [evidenceDay, setEvidenceDay] = useState("");
   const [evidenceTile, setEvidenceTile] = useState<FolioTileV2 | null>(null);
 
-  const [compiling, setCompiling] = useState(false);
+  const [flippedDay, setFlippedDay] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
 
   const [toastMsg, setToastMsg] = useState("");
@@ -63,12 +66,13 @@ export default function App() {
   const wheelLock = useRef<number>(0);
   const initializedWeekRef = useRef(false);
   const autoScanRanRef = useRef(false);
+  const autoWizardCheckedRef = useRef(false);
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, durationMs = 2100) => {
     setToastMsg(msg);
     setToastShow(true);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToastShow(false), 2100);
+    toastTimer.current = window.setTimeout(() => setToastShow(false), durationMs);
   }, []);
 
   const copyText = useCallback(
@@ -82,9 +86,9 @@ export default function App() {
   );
 
   const findLatestLiveDay = useCallback((next: V2StateResponse): string | null => {
-    const days = next.folios.length > 0 ? next.folios.map((d) => d.id) : next.bundles.map((b) => b.day);
+    const days = [...next.folios.map((d) => d.id), ...next.bundles.map((b) => b.day)];
     if (!days.length) return null;
-    return [...days].sort((a, b) => b.localeCompare(a))[0];
+    return [...new Set(days)].sort((a, b) => b.localeCompare(a))[0];
   }, []);
 
   const loadState = useCallback(
@@ -103,6 +107,17 @@ export default function App() {
             const curToday = getTodayIso();
             setWeekMonday(getMondayOfWeek(curToday));
             setSelectedDay(curToday);
+          }
+        }
+
+        if (!autoWizardCheckedRef.current) {
+          autoWizardCheckedRef.current = true;
+          if (
+            next.onboarding_completed === false &&
+            next.folios.length === 0 &&
+            next.bundles.length === 0
+          ) {
+            setWizardOpen(true);
           }
         }
 
@@ -192,12 +207,12 @@ export default function App() {
     [isSpecimen, liveBundles]
   );
 
-  // Ordered active non-future days inside the selected week (newest first, skips empty rest days)
+  // Ordered active non-future days inside the selected week (newest first)
   const activeDaysInWeek = useMemo(() => {
-    if (weekFolios.length > 0) return weekFolios.map((d) => d.id);
-    if (weekBundles.length > 0) return weekBundles.map((b) => b.day);
-    return [];
-  }, [weekFolios, weekBundles]);
+    if (isSpecimen) return weekFolios.map((d) => d.id);
+    const merged = new Set<string>([...weekFolios.map((d) => d.id), ...weekBundles.map((b) => b.day)]);
+    return [...merged].filter((d) => d <= todayIso).sort((a, b) => b.localeCompare(a));
+  }, [isSpecimen, weekFolios, weekBundles, todayIso]);
 
   const pickBestDayInWeek = useCallback(
     (mon: string, mode: "live" | "specimen") => {
@@ -206,13 +221,12 @@ export default function App() {
       const end = slots[6].day;
       const fols = mode === "specimen" ? SPECIMEN_FOLIOS : liveFolios;
       const buns = mode === "specimen" ? [] : liveBundles;
-      const activeIds = (
-        fols.some((d) => d.id >= start && d.id <= end)
-          ? fols.filter((d) => d.id >= start && d.id <= end).map((d) => d.id)
-          : buns.filter((b) => b.day >= start && b.day <= end).map((b) => b.day)
-      )
-        .filter((d) => d <= (mode === "specimen" ? SPECIMEN_MAX_DAY : getTodayIso()))
-        .sort((a, b) => b.localeCompare(a));
+      const maxDay = mode === "specimen" ? SPECIMEN_MAX_DAY : getTodayIso();
+      const merged = new Set<string>([
+        ...fols.filter((d) => d.id >= start && d.id <= end).map((d) => d.id),
+        ...buns.filter((b) => b.day >= start && b.day <= end).map((b) => b.day),
+      ]);
+      const activeIds = [...merged].filter((d) => d <= maxDay).sort((a, b) => b.localeCompare(a));
       if (activeIds.length > 0) return activeIds[0];
       const curToday = getTodayIso();
       if (mode === "live" && curToday >= start && curToday <= end) return curToday;
@@ -221,28 +235,34 @@ export default function App() {
     [liveFolios, liveBundles]
   );
 
+  const selectDay = useCallback((dayStr: string) => {
+    setSelectedDay(dayStr);
+    setFlippedDay(null);
+  }, []);
+
   const handleShiftWeek = useCallback(
     (delta: number) => {
       const nextMon = shiftWeekMonday(weekMonday, delta);
       if (!isSpecimen && nextMon > getMondayOfWeek(todayIso)) return;
       setWeekMonday(nextMon);
-      setSelectedDay(pickBestDayInWeek(nextMon, sourceMode));
+      selectDay(pickBestDayInWeek(nextMon, sourceMode));
       setViewMode("stack");
     },
-    [weekMonday, isSpecimen, todayIso, pickBestDayInWeek, sourceMode]
+    [weekMonday, isSpecimen, todayIso, pickBestDayInWeek, sourceMode, selectDay]
   );
 
   const handleJumpThisWeek = useCallback(() => {
     const mon = isSpecimen ? getMondayOfWeek(SPECIMEN_ANCHOR_DAY) : getMondayOfWeek(todayIso);
     setWeekMonday(mon);
-    setSelectedDay(pickBestDayInWeek(mon, sourceMode));
+    selectDay(pickBestDayInWeek(mon, sourceMode));
     setViewMode("stack");
-  }, [isSpecimen, todayIso, pickBestDayInWeek, sourceMode]);
+  }, [isSpecimen, todayIso, pickBestDayInWeek, sourceMode, selectDay]);
 
   const switchSourceMode = useCallback(
     (nextMode: "live" | "specimen") => {
       setSourceMode(nextMode);
       setViewMode("stack");
+      setFlippedDay(null);
       if (nextMode === "specimen") {
         setWeekMonday(getMondayOfWeek(SPECIMEN_ANCHOR_DAY));
         setSelectedDay(SPECIMEN_ANCHOR_DAY);
@@ -315,20 +335,13 @@ export default function App() {
   );
 
   const handleCompileDay = useCallback(
-    async (day: string) => {
-      setCompiling(true);
-      try {
-        const res = await folioApi.compileDay(day, false);
-        handleFolioUpdated(res.folio);
-        showToast(`✓ 已编译 ${day}`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err));
-        openSettings("gateway");
-      } finally {
-        setCompiling(false);
-      }
+    async (day: string, force = false): Promise<FolioDayV2> => {
+      const res = await folioApi.compileDay(day, force);
+      handleFolioUpdated(res.folio);
+      showToast(`✓ 已编译 ${day}`);
+      return res.folio;
     },
-    [handleFolioUpdated, showToast, openSettings]
+    [handleFolioUpdated, showToast]
   );
 
   const handleRescan14 = useCallback(async () => {
@@ -344,7 +357,27 @@ export default function App() {
     }
   }, [loadState, showToast]);
 
-  const anyOverlayOpen = chronicleOpen || settingsOpen || crystalOpen || searchOpen || evidenceOpen;
+  const handleOnboardingCompleted = useCallback(
+    async (resp: OnboardingCompleteResponse) => {
+      setWizardOpen(false);
+      setSourceMode("live");
+      setViewMode("stack");
+      setFlippedDay(null);
+      const curToday = getTodayIso();
+      setWeekMonday(getMondayOfWeek(curToday));
+      setSelectedDay(curToday);
+      await loadState(true);
+      const x = resp.scan_summary?.clean_events ?? 0;
+      const y = resp.scan_summary?.days_with_data?.length ?? 0;
+      showToast(
+        `✓ 已导入近 7 天共 ${x} 条真实记录（分布在 ${y} 天，点底部亮起的日期即可回看）`,
+        4500
+      );
+    },
+    [loadState, showToast]
+  );
+
+  const anyOverlayOpen = chronicleOpen || settingsOpen || wizardOpen || crystalOpen || searchOpen || evidenceOpen;
 
   const stepActiveDay = useCallback(
     (direction: "older" | "newer") => {
@@ -371,20 +404,22 @@ export default function App() {
 
       if (direction === "older") {
         if (curIdx < activeDaysInWeek.length - 1) {
-          setSelectedDay(activeDaysInWeek[curIdx + 1]);
+          selectDay(activeDaysInWeek[curIdx + 1]);
         } else if (weekFolios.length > 0) {
           setViewMode("river");
         }
       } else if (curIdx > 0) {
-        setSelectedDay(activeDaysInWeek[curIdx - 1]);
+        selectDay(activeDaysInWeek[curIdx - 1]);
       }
     },
-    [viewMode, activeDaysInWeek, selectedDay, weekFolios.length]
+    [viewMode, activeDaysInWeek, selectedDay, weekFolios.length, selectDay]
   );
 
   useEffect(() => {
     const onWheel = (ev: WheelEvent) => {
       if (anyOverlayOpen) return;
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest(".glass-scroll, .glass-modal-backdrop")) return;
       const now = Date.now();
       if (now - wheelLock.current < 280 || Math.abs(ev.deltaY) < 18) return;
       wheelLock.current = now;
@@ -411,6 +446,8 @@ export default function App() {
       if (ev.key === "Escape") {
         if (evidenceOpen) {
           setEvidenceOpen(false);
+        } else if (wizardOpen) {
+          return;
         } else if (searchOpen || crystalOpen) {
           setSearchOpen(false);
           setCrystalOpen(false);
@@ -434,7 +471,7 @@ export default function App() {
         setViewMode((m) => (m === "stack" ? "river" : "stack"));
         return;
       }
-      if (ev.key === "Enter" && viewMode === "stack") {
+      if (ev.key === "Enter" && viewMode === "stack" && flippedDay !== selectedDay) {
         const hit = weekFolios.find((d) => d.id === selectedDay);
         if (hit) openChronicle(hit, null);
         return;
@@ -450,6 +487,7 @@ export default function App() {
   }, [
     anyOverlayOpen,
     evidenceOpen,
+    wizardOpen,
     searchOpen,
     crystalOpen,
     settingsOpen,
@@ -459,14 +497,20 @@ export default function App() {
     viewMode,
     weekFolios,
     selectedDay,
+    flippedDay,
     openChronicle,
     stepActiveDay,
   ]);
 
+  const recentActiveDaysCount = useMemo(
+    () => liveBundles.filter((b) => b.total_clean_events > 0 && b.day !== selectedDay).length,
+    [liveBundles, selectedDay]
+  );
+  const refreshToken = state?.last_substrate_scan_at || "";
+
   const hasApiKey = Boolean(state?.gateway.has_api_key);
   const canGoNextWeek = isSpecimen ? true : shiftWeekMonday(weekMonday, 1) <= getMondayOfWeek(todayIso);
   const showThisWeekBtn = weekMonday !== currentAnchorMonday;
-  const hasAnyLiveData = liveFolios.length > 0 || liveBundles.length > 0;
 
   return (
     <>
@@ -554,18 +598,22 @@ export default function App() {
           folios={weekFolios}
           bundles={weekBundles}
           tracks={activeTracks}
-          hasAnyLiveData={hasAnyLiveData}
           isSpecimen={isSpecimen}
           hidden={viewMode !== "stack"}
           hasApiKey={hasApiKey}
-          compiling={compiling}
           scanning={scanning}
-          onSelectDay={(dayStr) => setSelectedDay(dayStr)}
+          flippedDay={flippedDay}
+          refreshToken={refreshToken}
+          recentActiveDaysCount={recentActiveDaysCount}
+          onSelectDay={selectDay}
+          onFlipToGlass={(dayStr) => setFlippedDay(dayStr)}
+          onFlipToFolio={() => setFlippedDay(null)}
           onOpenChronicle={openChronicle}
           onOpenSettings={openSettings}
           onCompileDay={handleCompileDay}
           onRescan14={handleRescan14}
-          onSwitchSpecimen={() => switchSourceMode("specimen")}
+          onStateChanged={() => loadState(true)}
+          onToast={showToast}
         />
         <CampaignRiverView
           weekMonday={weekMonday}
@@ -610,7 +658,7 @@ export default function App() {
                 title={title}
                 onClick={() => {
                   setViewMode("stack");
-                  setSelectedDay(slot.day);
+                  selectDay(slot.day);
                 }}
               >
                 <span className="pip" />
@@ -668,6 +716,17 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onClose={() => setSettingsOpen(false)}
         onStateChanged={() => loadState(true)}
+        onToast={showToast}
+        onReopenOnboarding={() => {
+          setSettingsOpen(false);
+          setWizardOpen(true);
+        }}
+      />
+
+      <FirstRunWizardModal
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        onCompleted={handleOnboardingCompleted}
         onToast={showToast}
       />
 

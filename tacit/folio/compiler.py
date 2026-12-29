@@ -1,10 +1,12 @@
-"""Runtime LLM API Key Folio compiler (Gemini native + OpenAI-compatible, zero offline fake fallback)."""
+"""Runtime LLM Folio compiler (Anthropic native + Gemini native + OpenAI-compatible + local CLI, zero offline fake fallback)."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +21,7 @@ from tacit.core.config import (
     TrackConfigItem,
     get_bundles_dir,
     get_folios_dir,
+    is_local_keyless_url,
     load_config,
     resolve_runtime_api_key,
 )
@@ -33,6 +36,30 @@ from tacit.folio.schema import (
 )
 
 GEMINI_DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
+ANTHROPIC_DEFAULT_BASE = "https://api.anthropic.com"
+_SYSTEM_FOLIO_BASE_CONCISE = (
+    "你是 Tacit v2.3 的工程总编（极简要点直出风格）。"
+    "你只基于提供的 Tier A 物理铁证（proofs.json）、Tier B 决策折点（decisions.json）与 Tier C 未收口线索（open_leads.json）提炼高密度工程摘要。"
+    "铁律：\n"
+    "1. 严格输出单个合法 JSON 对象，不带 Markdown 解释或前后文字。\n"
+    "2. 若 tier_a_proofs 非空，只有具备 Tier A 铁证或明确已闭环的 Tier B 事项才可写入 tiles（1~4 张），未完结/Tier C 事项必须归入 openLoops 与 nextFirstCut，严禁冒充已完成战果。\n"
+    "3. 若 tier_a_proofs 为空，请诚实地仅生成 1~2 张阶段推进切片，并将 shippedLabel 写为「N 项推进」或「轻探索日」。\n"
+    "4. 零幻觉：每个数字、commit、哈希、文件名与指标必须原样来自输入证据，严禁编造。\n"
+    "5. 极致精炼：直给结论与数字，删除铺垫寒暄；tile.title <= 12 个汉字（禁止反引号），禁止 AI 套话；tile.summary 为 16~32 字一句话事实；tile.narrative 为 1~2 段短句（共 70~140 字：问题→动作→结果数字）；tile.tacitLaw 为 1 句可复用工程规则。\n"
+)
+
+_SYSTEM_FOLIO_BASE_ENGLISH = (
+    "You are the Chief Editor of Tacit v2.3 (crisp English engineering chronicle, Stripe Press clarity)."
+    "Synthesize strictly from the provided Tier A proofs (proofs.json), Tier B decisions (decisions.json), and Tier C open leads (open_leads.json)."
+    "Hard rules:\n"
+    "1. Output strictly a single valid JSON object with no Markdown fences or surrounding prose.\n"
+    "2. Write all display copy (headline, dayThesis, dayOverview, dayStats, openLoops, nextFirstCut, shippedLabel, tile fields) in crisp, concrete English.\n"
+    "3. If tier_a_proofs is non-empty, only verified Tier A proofs or closed Tier B outcomes belong in tiles (1-4 cards). Keep unfinished/Tier C items in openLoops and nextFirstCut.\n"
+    "4. If tier_a_proofs is empty, emit 1-2 honest progress slices without fabricating shipped deliverables, and set shippedLabel to 'N in progress' or 'Light exploration'.\n"
+    "5. Zero hallucination: preserve every number, commit hash, filename, and metric verbatim from the evidence.\n"
+    "6. Sharp, restrained prose: tile.title <= 36 chars (no backticks), avoid AI clichés (delve, tapestry, game-changer, synergy, cutting-edge, paradigm shift); tile.summary 10-22 words; tile.narrative 2 tight paragraphs (real snag/rejected path + fix and verified metric); tile.tacitLaw 1 reusable first-principles takeaway.\n"
+)
+
 _SYSTEM_FOLIO_BASE = (
     "你是 Tacit v2.1 的首席出版编辑（Stripe Press × Apple Time Machine 风格）。"
     "你只基于提供的 Tier A 物理铁证（proofs.json）、Tier B 决策折点（decisions.json）与 Tier C 未收口线索（open_leads.json）进行高信噪比编译。"
@@ -73,6 +100,20 @@ def _resolve_backend(cfg: TacitConfig, api_key: str) -> tuple[str, str, str]:
     base = (cfg.gateway.base_url or "").strip().rstrip("/")
     model = (cfg.gateway.model_folio or "").strip() or (cfg.gateway.model_specialist or "gemini-2.5-flash")
     provider = cfg.gateway.provider
+
+    if provider == "local_cli":
+        cmd = (cfg.gateway.local_cli_command or "codex").strip() or "codex"
+        return "local_cli", "", f"cli:{cmd}"
+
+    if provider == "anthropic_native" or (
+        api_key.startswith("sk-ant-")
+        and not any(x in base.lower() for x in ("openai", "deepseek", "googleapis"))
+    ):
+        if not base or any(x in base.lower() for x in ("openai.com", "googleapis.com")):
+            base = ANTHROPIC_DEFAULT_BASE
+        if not model or model.startswith(("gpt-", "gemini-", "deepseek-")):
+            model = "claude-sonnet-4-20250514"
+        return "anthropic_native", base, model
 
     if provider == "gemini_native" or (
         api_key.startswith("AIza") and "openai" not in base.lower() and "deepseek" not in base.lower()
@@ -135,6 +176,102 @@ async def _call_gemini_native(
     return text
 
 
+async def _call_anthropic_native(
+    *,
+    base_url: str,
+    model: str,
+    api_key: str,
+    system: str,
+    user: str,
+    timeout_s: float,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    base = base_url.rstrip("/")
+    endpoint = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    body = {
+        "model": model,
+        "max_tokens": 4096,
+        "temperature": 0.25,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+    }
+    async with httpx.AsyncClient(timeout=timeout_s, transport=transport) as client:
+        resp = await client.post(endpoint, headers=headers, json=body)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Anthropic API HTTP {resp.status_code}: {_redact_key(resp.text[:280], api_key)}")
+    data = resp.json()
+    blocks = data.get("content") or []
+    if not isinstance(blocks, list):
+        raise RuntimeError("Anthropic API returned invalid content payload.")
+    text = "\n".join(
+        str(b.get("text") or "")
+        for b in blocks
+        if isinstance(b, dict) and b.get("type", "text") == "text"
+    ).strip()
+    if not text:
+        raise RuntimeError("Anthropic API returned empty text payload.")
+    return text
+
+
+async def _call_local_cli(
+    *,
+    cli_command: str,
+    system: str,
+    user: str,
+    timeout_s: float,
+) -> str:
+    cmd_name = (cli_command or "codex").strip() or "codex"
+    exe = shutil.which(cmd_name)
+    if not exe:
+        raise ApiKeyRequiredError(
+            f"未在 PATH 中找到本机命令 {cli_command!r}，请先安装登录或改配 API Key。"
+        )
+    full_prompt = (
+        f"{system.strip()}\n\n{user.strip()}\n\n"
+        "IMPORTANT: Output ONLY a single valid JSON object with no surrounding prose."
+    )
+    exe_low = Path(exe).name.lower()
+    if "claude" in exe_low:
+        args = [exe, "-p"]
+    elif "codex" in exe_low:
+        args = [exe, "exec", "--sandbox", "read-only", "-"]
+    elif "gemini" in exe_low:
+        args = [exe, "-p", "Respond with valid JSON only."]
+    else:
+        args = [exe]
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(full_prompt.encode("utf-8")),
+            timeout=timeout_s,
+        )
+    except asyncio.TimeoutError as exc:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise RuntimeError(f"Local CLI {cmd_name!r} timed out after {timeout_s:.1f}s.") from exc
+    stdout_text = stdout_b.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        preview = (stderr_text or stdout_text)[:280]
+        raise RuntimeError(f"Local CLI {cmd_name!r} exited {proc.returncode}: {preview}")
+    if not stdout_text:
+        raise RuntimeError(f"Local CLI {cmd_name!r} returned empty stdout.")
+    return stdout_text
+
+
 async def _call_openai_compatible(
     *,
     base_url: str,
@@ -146,7 +283,11 @@ async def _call_openai_compatible(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    elif not is_local_keyless_url(base_url):
+        headers["Authorization"] = "Bearer "
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -188,16 +329,49 @@ async def test_gateway_connection(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Validate real runtime API Key connectivity without ever using an offline fake fallback."""
-    api_key, key_source = resolve_runtime_api_key(cfg)
-    if not api_key:
+    """Validate real runtime LLM connectivity without ever using an offline fake fallback."""
+    if cfg.gateway.provider == "offline":
         raise ApiKeyRequiredError(
-            "未检测到可用 API Key。请在「API 驱动」中填写 Gemini / DeepSeek / OpenAI 密钥，或设置环境变量。"
+            "当前为离线模式（拒绝离线模板冒充 AI）。请配置 Anthropic / Gemini / DeepSeek / OpenAI 密钥、本机 CLI，或本地无密端点。"
         )
+    if cfg.gateway.provider == "local_cli":
+        cmd = (cfg.gateway.local_cli_command or "codex").strip() or "codex"
+        if not shutil.which(cmd):
+            raise ApiKeyRequiredError(
+                f"未在 PATH 中找到本机命令 {cfg.gateway.local_cli_command!r}，请先安装登录或改配 API Key。"
+            )
+        api_key, key_source = "", f"cli:{cmd}"
+    else:
+        api_key, key_source = resolve_runtime_api_key(cfg)
+        if not api_key:
+            if cfg.gateway.provider == "openai_compatible" and is_local_keyless_url(cfg.gateway.base_url):
+                key_source = "local_endpoint"
+            else:
+                raise ApiKeyRequiredError(
+                    "未检测到可用 API Key。请在「API 驱动」中填写 Anthropic / Gemini / DeepSeek / OpenAI 密钥，或设置环境变量。"
+                )
     provider, base_url, model = _resolve_backend(cfg, api_key)
     t0 = time.monotonic()
     ping_user = 'Return JSON: {"ok": true}'
-    if provider == "gemini_native":
+    if provider == "local_cli":
+        cli_command = (cfg.gateway.local_cli_command or "codex").strip() or "codex"
+        raw = await _call_local_cli(
+            cli_command=cli_command,
+            system="Respond with valid JSON only.",
+            user=ping_user,
+            timeout_s=min(60.0, float(cfg.gateway.timeout_seconds)),
+        )
+    elif provider == "anthropic_native":
+        raw = await _call_anthropic_native(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            system="Respond with valid JSON only.",
+            user=ping_user,
+            timeout_s=min(30.0, float(cfg.gateway.timeout_seconds)),
+            transport=transport,
+        )
+    elif provider == "gemini_native":
         raw = await _call_gemini_native(
             base_url=base_url,
             model=model,
@@ -239,19 +413,56 @@ def _load_json_safe(path: Path, default: Any) -> Any:
         return default
 
 
-def _validate_editorial_constraints(folio: FolioDayV2) -> list[str]:
+def _validate_editorial_constraints(folio: FolioDayV2, *, editorial_style: str = "press") -> list[str]:
     issues: list[str] = []
+    max_title_len = 36 if editorial_style == "english" else 14
     if "`" in folio.headline:
         issues.append("headline must not contain backticks")
     for idx, tile in enumerate(folio.tiles, 1):
         if "`" in tile.title:
             issues.append(f"tile[{idx}].title must not contain backticks")
-        if len(tile.title) > 14:
-            issues.append(f"tile[{idx}].title length {len(tile.title)} exceeds 14 chars: {tile.title}")
+        if len(tile.title) > max_title_len:
+            issues.append(
+                f"tile[{idx}].title length {len(tile.title)} exceeds {max_title_len} chars: {tile.title}"
+            )
         slop = find_slop_terms(f"{tile.title} {tile.summary} {' '.join(tile.narrative)} {tile.tacitLaw}")
         if slop:
             issues.append(f"tile[{idx}] contains AI slop terms: {', '.join(slop)}")
     return issues
+
+
+def _prepare_bundle_items(
+    raw_items: Any,
+    curation_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Exclude user-dropped items and highlight starred items so they appear first in prompts."""
+    if not isinstance(raw_items, list):
+        return [], 0, 0
+    starred_rows: list[dict[str, Any]] = []
+    normal_rows: list[dict[str, Any]] = []
+    starred_count = 0
+    excluded_count = 0
+
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        eid = str(item.get("event_id") or "")
+        action = curation_map.get(eid) if (eid and eid in curation_map) else str(item.get("curation") or "normal")
+        if action == "exclude":
+            excluded_count += 1
+            continue
+        if action == "star":
+            starred_count += 1
+            item["curation"] = "star"
+            item["starred"] = True
+            title = str(item.get("title") or "")
+            if not title.startswith("[★重点必选]"):
+                item["title"] = f"[★重点必选] {title}".strip()
+            starred_rows.append(item)
+        else:
+            normal_rows.append(item)
+    return [*starred_rows, *normal_rows], starred_count, excluded_count
 
 
 class FolioLLMCompiler:
@@ -269,8 +480,26 @@ class FolioLLMCompiler:
         self.transport = transport
 
     def _require_key(self) -> tuple[str, str, str, str]:
+        if self.config.gateway.provider == "offline":
+            raise ApiKeyRequiredError(
+                "Tacit v2.1 运行时编译强制需要真实大模型后端（拒绝离线模板冒充 AI）。请在「API 驱动」配置密钥或本机 CLI。"
+            )
+        if self.config.gateway.provider == "local_cli":
+            cmd = (self.config.gateway.local_cli_command or "codex").strip() or "codex"
+            if not shutil.which(cmd):
+                raise ApiKeyRequiredError(
+                    f"未在 PATH 中找到本机命令 {self.config.gateway.local_cli_command!r}，请先安装登录或改配 API Key。"
+                )
+            provider, base_url, model = _resolve_backend(self.config, "")
+            return "", provider, base_url, model
         api_key, _src = resolve_runtime_api_key(self.config)
         if not api_key:
+            if (
+                self.config.gateway.provider == "openai_compatible"
+                and is_local_keyless_url(self.config.gateway.base_url)
+            ):
+                provider, base_url, model = _resolve_backend(self.config, "")
+                return "", provider, base_url, model
             raise ApiKeyRequiredError(
                 "Tacit v2.1 运行时编译强制需要真实大模型 API Key（拒绝离线模板冒充 AI）。请在「API 驱动」配置密钥。"
             )
@@ -279,6 +508,24 @@ class FolioLLMCompiler:
 
     async def _invoke(self, api_key: str, provider: str, base_url: str, model: str, system: str, user: str) -> str:
         timeout_s = float(self.config.gateway.timeout_seconds)
+        if provider == "local_cli":
+            cli_command = (self.config.gateway.local_cli_command or "codex").strip() or "codex"
+            return await _call_local_cli(
+                cli_command=cli_command,
+                system=system,
+                user=user,
+                timeout_s=timeout_s,
+            )
+        if provider == "anthropic_native":
+            return await _call_anthropic_native(
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                system=system,
+                user=user,
+                timeout_s=timeout_s,
+                transport=self.transport,
+            )
         if provider == "gemini_native":
             return await _call_gemini_native(
                 base_url=base_url,
@@ -299,31 +546,112 @@ class FolioLLMCompiler:
             transport=self.transport,
         )
 
+    def _editorial_style(self) -> str:
+        raw = str(getattr(self.config, "editorial_style", "press") or "press").strip().lower()
+        return raw if raw in {"press", "concise", "english"} else "press"
+
+    def _custom_compile_prompt(self) -> str:
+        return str(getattr(self.config, "custom_compile_prompt", "") or "").strip()
+
     def _configured_tracks(self) -> list[TrackConfigItem]:
         if self.config.tracks:
             return list(self.config.tracks)
         return [TrackConfigItem.model_validate(t) for t in DEFAULT_TRACKS]
 
     def _build_system_folio(self) -> str:
+        style = self._editorial_style()
         tracks = self._configured_tracks()
         track_keys = " | ".join(t.key for t in tracks)
-        track_desc = "、".join(f"{t.key}（{t.zh}）" for t in tracks)
-        return (
-            f"{_SYSTEM_FOLIO_BASE}"
-            f"6. track 请从配置分类中选择：{track_keys}（含义：{track_desc}）；"
-            "gfx 仅限 gates|pulses|funnel|scale|drop|ramp|scatter|branches|stamps|deck|slash|merge|gap|diff|breaker|sync|lock。\n"
-            "7. 每个 tile 的 evidenceIds 请引用支撑该卡片的 tier_a_proofs / tier_b_decisions 中的 event_id 列表（若输入项含 event_id）。"
-        )
+        if style == "english":
+            track_desc = ", ".join(f"{t.key} ({t.label})" for t in tracks)
+            prompt = (
+                f"{_SYSTEM_FOLIO_BASE_ENGLISH}"
+                f"7. Choose track from configured keys: {track_keys} ({track_desc}); "
+                "gfx must be one of gates|pulses|funnel|scale|drop|ramp|scatter|branches|stamps|deck|slash|merge|gap|diff|breaker|sync|lock.\n"
+                "8. Populate each tile's evidenceIds with supporting event_id values from tier_a_proofs / tier_b_decisions when present.\n"
+                '9. Items marked "starred": true or "[★重点必选]" were explicitly starred by the user — prioritize them into primary tiles.'
+            )
+        else:
+            base = _SYSTEM_FOLIO_BASE_CONCISE if style == "concise" else _SYSTEM_FOLIO_BASE
+            track_desc = "、".join(f"{t.key}（{t.zh}）" for t in tracks)
+            prompt = (
+                f"{base}"
+                f"6. track 请从配置分类中选择：{track_keys}（含义：{track_desc}）；"
+                "gfx 仅限 gates|pulses|funnel|scale|drop|ramp|scatter|branches|stamps|deck|slash|merge|gap|diff|breaker|sync|lock。\n"
+                "7. 每个 tile 的 evidenceIds 请引用支撑该卡片的 tier_a_proofs / tier_b_decisions 中的 event_id 列表（若输入项含 event_id）。\n"
+                '8. 若输入项标记为 "starred": true 或标题含 "[★重点必选]"，这是用户手动标星的重点事项，务必优先纳入 tiles 卡片呈现。'
+            )
+        custom = self._custom_compile_prompt()
+        if custom:
+            if style == "english":
+                prompt += f"\n\nUser Editorial Directives (follow strictly without violating zero-hallucination or JSON rules):\n{custom}"
+            else:
+                prompt += f"\n\n用户附加编辑指令（在不违反零幻觉与 JSON 格式前提下严格执行）：\n{custom}"
+        return prompt
 
     def _build_system_rewrite(self) -> str:
+        style = self._editorial_style()
         tracks = self._configured_tracks()
         track_keys = " | ".join(t.key for t in tracks)
-        return (
+        prompt = (
             f"{_SYSTEM_REWRITE_BASE}"
             f"4. track 可使用配置分类（{track_keys}）或保留原有分类；"
             "gfx 仅限 gates|pulses|funnel|scale|drop|ramp|scatter|branches|stamps|deck|slash|merge|gap|diff|breaker|sync|lock；"
-            "若能对应原料包证据，可在 tile.evidenceIds 中填入匹配的 event_id。"
+            "若能对应原料包证据，可在 tile.evidenceIds 中填入匹配的 event_id。\n"
+            f"5. 当前文风预设：{style}（press=出版精炼中文，concise=极简工程中文，english=英文技术日志）。"
         )
+        custom = self._custom_compile_prompt()
+        if custom:
+            prompt += f"\n\n用户附加编辑指令：\n{custom}"
+        return prompt
+
+    def _get_day_curation_map(self, day: str) -> dict[str, str]:
+        getter = getattr(self.db, "get_day_curation", None)
+        if not callable(getter):
+            return {}
+        try:
+            raw = getter(day)
+            return dict(raw) if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def preview_day_payload(self, day: str) -> dict[str, Any]:
+        """Build the exact curation-filtered LLM payload and system prompt without requiring an API key."""
+        bundle_dir = get_bundles_dir() / day
+        manifest = _load_json_safe(bundle_dir / "manifest.json", None) or self.db.get_substrate_bundle(day) or {}
+        if not isinstance(manifest, dict):
+            manifest = {}
+        curation_map = self._get_day_curation_map(day)
+        raw_proofs = _load_json_safe(bundle_dir / "proofs.json", [])
+        raw_decisions = _load_json_safe(bundle_dir / "decisions.json", [])
+        raw_open_leads = _load_json_safe(bundle_dir / "open_leads.json", [])
+        raw_filtered = _load_json_safe(bundle_dir / "filtered.json", [])
+
+        proofs, p_star, p_excl = _prepare_bundle_items(raw_proofs, curation_map)
+        decisions, d_star, d_excl = _prepare_bundle_items(raw_decisions, curation_map)
+        open_leads, o_star, o_excl = _prepare_bundle_items(raw_open_leads, curation_map)
+        filtered_count = len(raw_filtered) if isinstance(raw_filtered, list) else int(manifest.get("filtered_count") or 0)
+
+        return {
+            "day": day,
+            "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
+            "editorial_style": self._editorial_style(),
+            "custom_compile_prompt": self._custom_compile_prompt(),
+            "system_prompt": self._build_system_folio(),
+            "counts": {
+                "tier_a": len(proofs),
+                "tier_b": len(decisions),
+                "tier_c": len(open_leads),
+                "starred": p_star + d_star + o_star,
+                "excluded": p_excl + d_excl + o_excl,
+                "filtered": filtered_count,
+            },
+            "items": {
+                "proofs": proofs,
+                "decisions": decisions,
+                "open_leads": open_leads,
+            },
+        }
 
     def _build_day_prompt(
         self,
@@ -334,52 +662,100 @@ class FolioLLMCompiler:
         open_leads: list[dict[str, Any]],
         repair_note: str = "",
     ) -> str:
+        style = self._editorial_style()
         labels = format_day_labels(day)
         tracks = self._configured_tracks()
         sample_track = tracks[0].key if tracks else "ENGINEERING"
-        schema_example = {
-            "id": day,
-            "shortDate": labels["shortDate"],
-            "displayDate": labels["displayDate"],
-            "weekday": labels["weekday"],
-            "shippedLabel": "N 项封盘",
-            "flowLabel": "DEEP FLOW Xh Ym",
-            "dayThesis": "38~54 字一句话总结今日最核心的真实推进。",
-            "headline": "8~16 字典藏衬线大标题",
-            "dayOverview": "90~160 字全天战略脉络，不写套话。",
-            "dayStats": [{"v": "值", "k": "短标签"}, {"v": "值", "k": "短标签"}, {"v": "值", "k": "短标签"}],
-            "openLoops": ["未收口事项 1", "未收口事项 2"],
-            "nextFirstCut": "明日开工第一刀（清晰可执行指令）",
-            "tiles": [
-                {
-                    "id": f"d{day[-2:]}-1",
-                    "track": sample_track,
-                    "timeSpan": "HH:MM–HH:MM",
-                    "title": "不超过12字标题",
-                    "metric": "1 个核心量化徽章",
-                    "summary": "24~44 字精华微注",
-                    "gfx": "gates",
-                    "origin": "起点短语",
-                    "pivot": "破局折点短语",
-                    "outcome": "封盘结果短语",
-                    "proofFile": "真实证据文件名或 commit",
-                    "evidenceIds": ["ev-..."],
-                    "narrative": ["第1段：现场与踩坑/被否决退路", "第2段：破局动作与最终核验数字"],
-                    "tacitLaw": "1 句可复用经验定律",
-                    "proofLines": [{"t": "add", "s": "+ key metric from proofs.json"}],
-                    "resumeCmd": "一键复制的续接指令",
-                    "starText": "1 句可进履历的 STAR 战绩",
-                }
-            ],
-        }
+        if style == "english":
+            schema_example = {
+                "id": day,
+                "shortDate": labels["shortDate"],
+                "displayDate": labels["displayDate"],
+                "weekday": labels["weekday"],
+                "shippedLabel": "N shipped",
+                "flowLabel": "DEEP FLOW Xh Ym",
+                "dayThesis": "One crisp sentence summarizing the day's real engineering progress.",
+                "headline": "Sharp 4-8 word English headline",
+                "dayOverview": "2-3 concise sentences outlining the strategic arc without fluff.",
+                "dayStats": [{"v": "val", "k": "label"}, {"v": "val", "k": "label"}, {"v": "val", "k": "label"}],
+                "openLoops": ["Open loop 1", "Open loop 2"],
+                "nextFirstCut": "Concrete first executable move for tomorrow morning",
+                "tiles": [
+                    {
+                        "id": f"d{day[-2:]}-1",
+                        "track": sample_track,
+                        "timeSpan": "HH:MM–HH:MM",
+                        "title": "Concise title <= 36 chars",
+                        "metric": "1 key metric badge",
+                        "summary": "10-22 word crisp engineering summary.",
+                        "gfx": "gates",
+                        "origin": "Starting state",
+                        "pivot": "Key decision or snag",
+                        "outcome": "Verified outcome",
+                        "proofFile": "Actual filename or commit",
+                        "evidenceIds": ["ev-..."],
+                        "narrative": ["Para 1: snag or rejected path", "Para 2: fix and verified metric"],
+                        "tacitLaw": "1 reusable first-principles takeaway",
+                        "proofLines": [{"t": "add", "s": "+ key metric from proofs.json"}],
+                        "resumeCmd": "Actionable resume instruction",
+                        "starText": "1 resume-ready STAR bullet",
+                    }
+                ],
+            }
+        else:
+            schema_example = {
+                "id": day,
+                "shortDate": labels["shortDate"],
+                "displayDate": labels["displayDate"],
+                "weekday": labels["weekday"],
+                "shippedLabel": "N 项封盘",
+                "flowLabel": "DEEP FLOW Xh Ym",
+                "dayThesis": "38~54 字一句话总结今日最核心的真实推进。",
+                "headline": "8~16 字典藏衬线大标题",
+                "dayOverview": "90~160 字全天战略脉络，不写套话。",
+                "dayStats": [{"v": "值", "k": "短标签"}, {"v": "值", "k": "短标签"}, {"v": "值", "k": "短标签"}],
+                "openLoops": ["未收口事项 1", "未收口事项 2"],
+                "nextFirstCut": "明日开工第一刀（清晰可执行指令）",
+                "tiles": [
+                    {
+                        "id": f"d{day[-2:]}-1",
+                        "track": sample_track,
+                        "timeSpan": "HH:MM–HH:MM",
+                        "title": "不超过12字标题",
+                        "metric": "1 个核心量化徽章",
+                        "summary": "24~44 字精华微注",
+                        "gfx": "gates",
+                        "origin": "起点短语",
+                        "pivot": "破局折点短语",
+                        "outcome": "封盘结果短语",
+                        "proofFile": "真实证据文件名或 commit",
+                        "evidenceIds": ["ev-..."],
+                        "narrative": ["第1段：现场与踩坑/被否决退路", "第2段：破局动作与最终核验数字"],
+                        "tacitLaw": "1 句可复用经验定律",
+                        "proofLines": [{"t": "add", "s": "+ key metric from proofs.json"}],
+                        "resumeCmd": "一键复制的续接指令",
+                        "starText": "1 句可进履历的 STAR 战绩",
+                    }
+                ],
+            }
         payload = {
             "day": day,
+            "editorial_style": style,
             "projects": manifest.get("projects", []),
             "flow_minutes": manifest.get("flow_minutes", 0),
             "tier_a_proofs": proofs[:40],
             "tier_b_decisions": decisions[:50],
             "tier_c_open_leads": open_leads[:25],
         }
+        if style == "english":
+            prompt = (
+                f"Compile the frozen {day} substrate bundle below into strict FolioDayV2 JSON in crisp English.\n"
+                f"Schema example:\n{json.dumps(schema_example, ensure_ascii=False)}\n\n"
+                f"Frozen bundle:\n{json.dumps(payload, ensure_ascii=False)}"
+            )
+            if repair_note:
+                prompt += f"\n\nPrevious output failed hard validation. Fix and re-emit full JSON: {repair_note}"
+            return prompt
         prompt = (
             f"请把以下 {day} 冻结原料包编译为严格的 FolioDayV2 JSON。\n"
             f"JSON 结构样例：\n{json.dumps(schema_example, ensure_ascii=False)}\n\n"
@@ -453,9 +829,10 @@ class FolioLLMCompiler:
             raise FileNotFoundError(f"未找到 {day} 的现有画册或冻结原料包。")
 
         manifest_dict = manifest if isinstance(manifest, dict) else {}
-        proofs = _load_json_safe(bundle_dir / "proofs.json", [])
-        decisions = _load_json_safe(bundle_dir / "decisions.json", [])
-        open_leads = _load_json_safe(bundle_dir / "open_leads.json", [])
+        curation_map = self._get_day_curation_map(day)
+        proofs, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "proofs.json", []), curation_map)
+        decisions, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "decisions.json", []), curation_map)
+        open_leads, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "open_leads.json", []), curation_map)
         labels = format_day_labels(day)
         system_prompt = self._build_system_rewrite()
 
@@ -548,9 +925,12 @@ class FolioLLMCompiler:
                 if bundle_sha and cached.get("bundleSha256") == bundle_sha:
                     return FolioDayV2.model_validate(cached)
 
-        proofs = _load_json_safe(bundle_dir / "proofs.json", [])
-        decisions = _load_json_safe(bundle_dir / "decisions.json", [])
-        open_leads = _load_json_safe(bundle_dir / "open_leads.json", [])
+        curation_map = self._get_day_curation_map(day)
+        proofs, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "proofs.json", []), curation_map)
+        decisions, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "decisions.json", []), curation_map)
+        open_leads, _, _ = _prepare_bundle_items(_load_json_safe(bundle_dir / "open_leads.json", []), curation_map)
+        style = self._editorial_style()
+        max_title_len = 36 if style == "english" else 14
         labels = format_day_labels(day)
         flow_m = int(manifest.get("flow_minutes") or 0)
         default_flow_lbl = f"DEEP FLOW {flow_m // 60}h {flow_m % 60:02d}m" if flow_m > 0 else "FLOW ARCHIVED"
@@ -571,11 +951,17 @@ class FolioLLMCompiler:
                 parsed["weekday"] = parsed.get("weekday") or labels["weekday"]
                 parsed["spectrum"] = manifest.get("spectrum") or parsed.get("spectrum") or []
                 parsed["flowLabel"] = parsed.get("flowLabel") or default_flow_lbl
-                parsed["shippedLabel"] = (
-                    parsed.get("shippedLabel")
-                    if int(manifest.get("tier_a_count") or 0) == 0 and parsed.get("shippedLabel")
-                    else f"{len(parsed.get('tiles') or [])} 项封盘"
-                )
+                if style == "english":
+                    parsed["shippedLabel"] = (
+                        parsed.get("shippedLabel")
+                        or f"{len(parsed.get('tiles') or [])} shipped"
+                    )
+                else:
+                    parsed["shippedLabel"] = (
+                        parsed.get("shippedLabel")
+                        if int(manifest.get("tier_a_count") or 0) == 0 and parsed.get("shippedLabel")
+                        else f"{len(parsed.get('tiles') or [])} 项封盘"
+                    )
                 parsed["userEdited"] = False
                 parsed["bundleSha256"] = bundle_sha
                 parsed["compiledModel"] = model
@@ -583,14 +969,14 @@ class FolioLLMCompiler:
                 parsed["compiledAt"] = _utc_now_iso()
 
                 folio = FolioDayV2.model_validate(parsed)
-                issues = _validate_editorial_constraints(folio)
+                issues = _validate_editorial_constraints(folio, editorial_style=style)
                 if issues and attempt == 0:
                     repair_note = "; ".join(issues)
                     continue
                 if issues:
                     # Final safety clamp on title length only if second attempt still slightly long.
                     for tile in folio.tiles:
-                        tile.title = tile.title.replace("`", "")[:14].strip()
+                        tile.title = tile.title.replace("`", "")[:max_title_len].strip()
                     folio.headline = folio.headline.replace("`", "").strip()
 
                 data = folio.model_dump()

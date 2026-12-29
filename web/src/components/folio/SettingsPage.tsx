@@ -2,7 +2,11 @@ import React, { useEffect, useState } from "react";
 import { folioApi } from "../../lib/folioApi";
 import type {
   DoctorReport,
+  EditorialStylePreset,
+  FileRuleConfigItem,
   IncinerateResult,
+  PluginDryRunResult,
+  PluginScriptItem,
   SettingsPageProps,
   SettingsSectionId,
   TrackConfigItem,
@@ -10,14 +14,130 @@ import type {
 import { DEFAULT_TRACKS, TRACK_COLOR_PRESETS } from "../../types/folio";
 
 const NAV_ITEMS: { id: SettingsSectionId; num: string; label: string; dot: string }[] = [
-  { id: "gateway", num: "01", label: "大模型 API", dot: "var(--c-multi)" },
-  { id: "sources", num: "02", label: "目录与 Git 身份", dot: "var(--c-harbor)" },
+  { id: "gateway", num: "01", label: "大模型 API 与文风", dot: "var(--c-multi)" },
+  { id: "sources", num: "02", label: "数据源、规则与插件", dot: "var(--c-harbor)" },
   { id: "tracks", num: "03", label: "分类标签自定义", dot: "var(--c-3d)" },
   { id: "automation", num: "04", label: "自动扫描与定时编译", dot: "var(--c-biz)" },
   { id: "privacy", num: "05", label: "隐私过滤与清理数据", dot: "var(--v22-danger)" },
 ];
 
+const EDITORIAL_STYLE_OPTIONS: {
+  id: EditorialStylePreset;
+  label: string;
+  desc: string;
+}[] = [
+  {
+    id: "press",
+    label: "精炼出版风（默认）",
+    desc: "克制锐利，突出因果转折与最终结果",
+  },
+  {
+    id: "concise",
+    label: "极简要点直出",
+    desc: "去掉背景铺垫，直接列结论与关键数据",
+  },
+  {
+    id: "english",
+    label: "英文技术日志 English",
+    desc: "以简洁英文工程日志输出（保留完整英文标题）",
+  },
+];
+
+const DEFAULT_ENABLED_COLLECTORS = [
+  "git",
+  "claude_code",
+  "codex",
+  "agy",
+  "inbox",
+  "file_rules",
+  "plugins",
+];
+
+const CORE_COLLECTORS: { id: string; title: string; desc: string }[] = [
+  { id: "git", title: "Git 提交", desc: "扫描活跃工程仓库里属于你的代码提交" },
+  { id: "claude_code", title: "Claude Code", desc: "读取本地 Claude Code 会话与关键改动" },
+  { id: "codex", title: "Codex", desc: "读取本地 Codex 对话与任务记录" },
+  { id: "agy", title: "Antigravity", desc: "读取本地 Antigravity 会话日志" },
+  { id: "inbox", title: "投递箱与随手记", desc: "收编投递箱文件、tacit log 与 HTTP 笔记" },
+  { id: "file_rules", title: "文件通配符规则", desc: "按下方规则自动抓取报告与基准结果" },
+  { id: "plugins", title: "本地脚本插件", desc: "运行 ~/.tacit/plugins/ 中已启用的脚本" },
+];
+
+const NICHE_COLLECTORS: { id: string; title: string; desc: string }[] = [
+  { id: "deepseek_harness", title: "DeepSeek Harness (DSH)", desc: "读取本地 DSH 运行与会话日志" },
+  { id: "zcode", title: "ZCode", desc: "读取本地 ZCode 会话记录" },
+  { id: "feishu", title: "飞书", desc: "读取本地导出的飞书工作记录" },
+  { id: "focus", title: "窗口焦点", desc: "读取本地应用活跃时长（可选）" },
+  { id: "harbor", title: "Harbor", desc: "读取 Harbor 评测任务产物" },
+  { id: "obsidian", title: "Obsidian 笔记库", desc: "仅在配置了库路径时抓取工作笔记" },
+];
+
+const DEFAULT_FILE_RULES: FileRuleConfigItem[] = [
+  { id: "reports-json", label: "评测与验收 JSON", root: "", glob: "**/reports/*.json", tier: "A", enabled: true },
+  { id: "reports-md", label: "技术与复盘报告 MD", root: "", glob: "**/reports/*.md", tier: "A", enabled: true },
+  { id: "benchmarks", label: "基准压测结果", root: "", glob: "**/benchmark*.json", tier: "A", enabled: true },
+  { id: "eval-result", label: "任务运行结果 result.json", root: "", glob: "**/result.json", tier: "A", enabled: true },
+];
+
+const PLUGIN_TEMPLATE_BUTTONS: { id: string; label: string }[] = [
+  { id: "github_activity", label: "一键安装 GitHub PR/Issue 模板" },
+  { id: "cursor_sessions", label: "一键安装 Cursor 会话模板" },
+  { id: "custom_template", label: "一键安装通用自定义模板" },
+];
+
+const QUICK_INGEST_SNIPPETS: { id: string; label: string; desc: string; cmd: string }[] = [
+  {
+    id: "today",
+    label: "查看今日待办与实时记录",
+    desc: "在终端快速看交接棒、待办清单和今天已抓到的事件",
+    cmd: "tacit today",
+  },
+  {
+    id: "log",
+    label: "命令行随手记一笔",
+    desc: "直接写入今天的数据底座，重扫也不会丢失",
+    cmd: `tacit log "完成了接口压测" -p api`,
+  },
+  {
+    id: "curl",
+    label: "HTTP 开放投递接口",
+    desc: "供脚本、CI 或任何外部工具通过 POST 写入事件",
+    cmd: `curl -X POST http://127.0.0.1:7420/api/v2/ingest -H "Content-Type: application/json" -d '{"text":"完成了接口压测","project":"api","tier":"A"}'`,
+  },
+];
+
+const LOCAL_CLI_OPTIONS: {
+  id: "claude" | "codex" | "gemini";
+  label: string;
+  desc: string;
+}[] = [
+  { id: "claude", label: "claude", desc: "调用本机已登录的 Claude Code CLI（只读）" },
+  { id: "codex", label: "codex", desc: "调用本机已登录的 Codex CLI（只读沙箱）" },
+  { id: "gemini", label: "gemini", desc: "调用本机已登录的 Gemini CLI（只读）" },
+];
+
 const GATEWAY_PRESETS = [
+  {
+    id: "local_cli",
+    label: "本机 CLI 免 Key",
+    provider: "local_cli",
+    base_url: "",
+    model_folio: "",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic Claude",
+    provider: "anthropic_native",
+    base_url: "https://api.anthropic.com",
+    model_folio: "claude-sonnet-4-20250514",
+  },
+  {
+    id: "ollama",
+    label: "本地 Ollama (免 Key)",
+    provider: "openai_compatible",
+    base_url: "http://127.0.0.1:11434/v1",
+    model_folio: "qwen2.5-coder:7b",
+  },
   {
     id: "gemini",
     label: "Gemini 原生",
@@ -41,9 +161,25 @@ const GATEWAY_PRESETS = [
   },
 ] as const;
 
+function isLocalKeylessBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 interface TrackDraft extends TrackConfigItem {
   draftId: string;
   keywordsText: string;
+}
+
+interface FileRuleDraft extends FileRuleConfigItem {
+  draftId: string;
 }
 
 function toTrackDrafts(items?: TrackConfigItem[]): TrackDraft[] {
@@ -53,6 +189,50 @@ function toTrackDrafts(items?: TrackConfigItem[]): TrackDraft[] {
     draftId: `${t.key || "TRACK"}-${idx}`,
     keywordsText: (t.keywords || []).join(", "),
   }));
+}
+
+function toFileRuleDrafts(items?: FileRuleConfigItem[]): FileRuleDraft[] {
+  const src = Array.isArray(items) ? items : DEFAULT_FILE_RULES;
+  return src.map((rule, idx) => ({
+    id: rule.id || `rule-${idx + 1}`,
+    label: rule.label || "",
+    root: rule.root || "",
+    glob: rule.glob || "",
+    tier: rule.tier === "B" || rule.tier === "C" ? rule.tier : "A",
+    enabled: rule.enabled !== false,
+    draftId: `${rule.id || "rule"}-${idx}`,
+  }));
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.setAttribute("readonly", "true");
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeList(items: string[]): string[] {
@@ -158,26 +338,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onClose,
   onStateChanged,
   onToast,
+  onReopenOnboarding,
 }) => {
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
   const [busy, setBusy] = useState<string | null>(null);
   const [gatewayMsg, setGatewayMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
 
-  // Section 1: Gateway
+  // Section 1: Gateway & Editorial Style
   const [provider, setProvider] = useState("openai_compatible");
   const [baseUrl, setBaseUrl] = useState("");
   const [modelFolio, setModelFolio] = useState("");
+  const [localCliCommand, setLocalCliCommand] = useState("codex");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [timeoutSec, setTimeoutSec] = useState(90);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [keySource, setKeySource] = useState("");
+  const [editorialStyle, setEditorialStyle] = useState<EditorialStylePreset>("press");
+  const [customCompilePrompt, setCustomCompilePrompt] = useState("");
 
-  // Section 2: Sources & Git Author
+  // Section 2: Sources, Collector Switches, File Rules & Plugins
   const [workspaceParents, setWorkspaceParents] = useState<string[]>([]);
   const [projectRoots, setProjectRoots] = useState<string[]>([]);
   const [gitFilterEnabled, setGitFilterEnabled] = useState(true);
   const [gitEmails, setGitEmails] = useState<string[]>([]);
   const [gitNames, setGitNames] = useState<string[]>([]);
+  const [enabledCollectors, setEnabledCollectors] = useState<string[]>(DEFAULT_ENABLED_COLLECTORS);
+  const [fileRuleDrafts, setFileRuleDrafts] = useState<FileRuleDraft[]>(() => toFileRuleDrafts());
+  const [disabledPlugins, setDisabledPlugins] = useState<string[]>([]);
+  const [pluginsList, setPluginsList] = useState<PluginScriptItem[]>([]);
+  const [pluginsDir, setPluginsDir] = useState("~/.tacit/plugins");
+  const [pluginsLoading, setPluginsLoading] = useState(false);
+  const [pluginMsg, setPluginMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
+  const [pluginDryRuns, setPluginDryRuns] = useState<Record<string, PluginDryRunResult>>({});
+  const [dryRunningId, setDryRunningId] = useState<string | null>(null);
+  const [rulesMsg, setRulesMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
+  const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [scanMsg, setScanMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
@@ -210,17 +405,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setProvider(gw.provider || "openai_compatible");
       setBaseUrl(gw.base_url || "");
       setModelFolio(gw.model_folio || "");
+      setLocalCliCommand((gw.local_cli_command || "codex").trim() || "codex");
       setTimeoutSec(gw.timeout_seconds ?? 90);
       setHasApiKey(Boolean(gw.has_api_key));
       setKeySource(gw.key_source || "");
       setApiKeyDraft("");
     }
     if (s) {
+      setEditorialStyle(
+        s.editorial_style === "concise" || s.editorial_style === "english" ? s.editorial_style : "press"
+      );
+      setCustomCompilePrompt(s.custom_compile_prompt || "");
       setWorkspaceParents(s.workspace_parents || []);
       setProjectRoots(s.project_roots || []);
       setGitFilterEnabled(Boolean(s.git_author_filter_enabled));
       setGitEmails(s.git_author_emails || []);
       setGitNames(s.git_author_names || []);
+      setEnabledCollectors(
+        Array.isArray(s.enabled_collectors) ? s.enabled_collectors : DEFAULT_ENABLED_COLLECTORS
+      );
+      setFileRuleDrafts(toFileRuleDrafts(s.file_rules));
+      setDisabledPlugins(Array.isArray(s.disabled_plugins) ? s.disabled_plugins : []);
+      if (s.plugins_dir) {
+        setPluginsDir(s.plugins_dir);
+      }
       setTrackDrafts(toTrackDrafts(s.tracks));
       setAutoScanEnabled(Boolean(s.auto_scan_enabled));
       setAutoScanInterval(Math.max(5, Math.min(360, Number(s.auto_scan_interval_minutes) || 30)));
@@ -239,6 +447,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setSection(initialSection || "gateway");
     setGatewayMsg(null);
     setScanMsg(null);
+    setRulesMsg(null);
+    setPluginMsg(null);
     setIncConfirming(false);
     setIncError(null);
     applySettingsObject(state?.settings, state?.gateway);
@@ -273,9 +483,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const loadPlugins = async () => {
+    setPluginsLoading(true);
+    try {
+      const res = await folioApi.getPlugins();
+      setPluginsList(res.plugins || []);
+      if (res.plugins_dir) {
+        setPluginsDir(res.plugins_dir);
+      }
+    } catch (err) {
+      setPluginMsg({
+        kind: "err",
+        text: err instanceof Error ? err.message : "加载本地脚本插件失败",
+      });
+    } finally {
+      setPluginsLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (open && section === "sources") {
       loadDoctor();
+      loadPlugins();
     }
   }, [open, section]);
 
@@ -283,10 +512,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setBusy("gateway-save");
     setGatewayMsg(null);
     try {
+      const normalizedCli = (localCliCommand || "codex").trim() || "codex";
       const payload: {
         provider: string;
         base_url: string;
         model_folio: string;
+        local_cli_command: string;
         timeout_seconds: number;
         api_key?: string;
         keep_existing?: boolean;
@@ -294,20 +525,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         provider,
         base_url: baseUrl.trim(),
         model_folio: modelFolio.trim(),
+        local_cli_command: normalizedCli,
         timeout_seconds: Math.max(10, Math.min(300, Number(timeoutSec) || 90)),
       };
-      if (apiKeyDraft.trim()) {
+      if (provider !== "local_cli" && apiKeyDraft.trim()) {
         payload.api_key = apiKeyDraft.trim();
       } else {
         payload.keep_existing = true;
       }
-      const res = await folioApi.updateSettings({ gateway: payload });
+      const res = await folioApi.updateSettings({
+        gateway: payload,
+        editorial_style: editorialStyle,
+        custom_compile_prompt: customCompilePrompt.trim(),
+      });
+      setLocalCliCommand((res.gateway.local_cli_command || normalizedCli).trim() || "codex");
       setHasApiKey(Boolean(res.gateway.has_api_key));
       setKeySource(res.gateway.key_source || "");
       setApiKeyDraft("");
       await onStateChanged();
-      setGatewayMsg({ kind: "ok", text: "API 配置已保存。" });
-      onToast("✓ 已保存大模型 API 配置");
+      setGatewayMsg({ kind: "ok", text: "API 与汇报文风配置已保存。" });
+      onToast("✓ 已保存 API 与汇报文风配置");
     } catch (err) {
       setGatewayMsg({ kind: "err", text: err instanceof Error ? err.message : "保存 API 配置失败" });
     } finally {
@@ -350,6 +587,138 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setScanMsg({ kind: "err", text: err instanceof Error ? err.message : "保存失败" });
     } finally {
       setBusy(null);
+    }
+  };
+
+  const toggleCollector = (collectorId: string, checked: boolean) => {
+    setEnabledCollectors((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        next.add(collectorId);
+      } else {
+        next.delete(collectorId);
+      }
+      return Array.from(next);
+    });
+  };
+
+  const handleSaveCollectorsAndRules = async () => {
+    setBusy("rules-save");
+    setRulesMsg(null);
+    try {
+      const cleanedRules: FileRuleConfigItem[] = fileRuleDrafts
+        .map((r, idx) => ({
+          id: (r.id || `rule-${idx + 1}`).trim().replace(/\s+/g, "-"),
+          label: r.label.trim() || `自定义规则 ${idx + 1}`,
+          root: r.root.trim(),
+          glob: r.glob.trim(),
+          tier: (r.tier === "B" || r.tier === "C" ? r.tier : "A") as "A" | "B" | "C",
+          enabled: Boolean(r.enabled),
+        }))
+        .filter((r) => Boolean(r.glob));
+
+      const res = await folioApi.updateSettings({
+        enabled_collectors: normalizeList(enabledCollectors),
+        file_rules: cleanedRules,
+        disabled_plugins: normalizeList(disabledPlugins),
+      });
+      setEnabledCollectors(
+        Array.isArray(res.settings.enabled_collectors)
+          ? res.settings.enabled_collectors
+          : normalizeList(enabledCollectors)
+      );
+      setFileRuleDrafts(
+        toFileRuleDrafts(
+          Array.isArray(res.settings.file_rules) ? res.settings.file_rules : cleanedRules
+        )
+      );
+      if (Array.isArray(res.settings.disabled_plugins)) {
+        setDisabledPlugins(res.settings.disabled_plugins);
+      }
+      await onStateChanged();
+      await loadDoctor();
+      setRulesMsg({ kind: "ok", text: "数据源开关与文件规则已保存。" });
+      onToast("✓ 已保存数据源与规则配置");
+    } catch (err) {
+      setRulesMsg({ kind: "err", text: err instanceof Error ? err.message : "保存规则失败" });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleInstallTemplate = async (templateId: string, label: string) => {
+    setBusy(`tpl-${templateId}`);
+    setPluginMsg(null);
+    try {
+      await folioApi.installPluginTemplate(templateId);
+      await loadPlugins();
+      await onStateChanged();
+      setPluginMsg({ kind: "ok", text: `已安装模板：${label}。可点击「试跑预览」立即检查输出。` });
+      onToast(`✓ 已安装 ${label}`);
+    } catch (err) {
+      setPluginMsg({ kind: "err", text: err instanceof Error ? err.message : "安装模板失败" });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleTogglePlugin = async (pluginId: string, enabled: boolean) => {
+    const prevDisabled = disabledPlugins;
+    const nextSet = new Set(prevDisabled);
+    if (enabled) {
+      nextSet.delete(pluginId);
+    } else {
+      nextSet.add(pluginId);
+    }
+    const nextDisabled = Array.from(nextSet);
+    setDisabledPlugins(nextDisabled);
+    setPluginsList((prev) =>
+      prev.map((p) => (p.id === pluginId ? { ...p, enabled } : p))
+    );
+    setBusy(`plugin-toggle-${pluginId}`);
+    setPluginMsg(null);
+    try {
+      await folioApi.updateSettings({ disabled_plugins: nextDisabled });
+      await onStateChanged();
+      onToast(enabled ? `✓ 已启用插件 ${pluginId}` : `已停用插件 ${pluginId}`);
+    } catch (err) {
+      setDisabledPlugins(prevDisabled);
+      setPluginsList((prev) =>
+        prev.map((p) => (p.id === pluginId ? { ...p, enabled: !enabled } : p))
+      );
+      setPluginMsg({ kind: "err", text: err instanceof Error ? err.message : "切换插件状态失败" });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDryRunPlugin = async (pluginId: string) => {
+    setDryRunningId(pluginId);
+    setPluginMsg(null);
+    try {
+      const result = await folioApi.dryRunPlugin(pluginId, 3);
+      setPluginDryRuns((prev) => ({ ...prev, [pluginId]: result }));
+      setPluginMsg({
+        kind: result.ok ? "ok" : "err",
+        text: `${pluginId} 试跑${result.ok ? "完成" : "异常"}：捕获 ${result.events_count} 条，耗时 ${result.elapsed_ms}ms`,
+      });
+    } catch (err) {
+      setPluginMsg({ kind: "err", text: err instanceof Error ? err.message : "插件试跑失败" });
+    } finally {
+      setDryRunningId(null);
+    }
+  };
+
+  const handleCopySnippet = async (id: string, cmd: string) => {
+    const ok = await copyText(cmd);
+    if (ok) {
+      setCopiedSnippetId(id);
+      onToast("✓ 命令已复制到剪贴板");
+      window.setTimeout(() => {
+        setCopiedSnippetId((curr) => (curr === id ? null : curr));
+      }, 1600);
+    } else {
+      onToast("复制失败，请手动选中命令复制");
     }
   };
 
@@ -476,6 +845,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const activeRoots = state?.sources.active_roots || [];
   const inboxDir = state?.sources.inbox_dir || "~/.tacit/inbox";
   const keyBadgeReady = hasApiKey || Boolean(state?.gateway.has_api_key);
+  const effectiveKeySource = keySource || state?.gateway.key_source || "";
+  const isLocalCli = provider === "local_cli";
+  const isLocalOllama = provider === "openai_compatible" && isLocalKeylessBaseUrl(baseUrl);
+  const readyBadgeLabel = !keyBadgeReady
+    ? "大模型未配置"
+    : effectiveKeySource.startsWith("cli:")
+      ? `本机 CLI 已就绪 (${effectiveKeySource.slice(4)})`
+      : effectiveKeySource === "local_endpoint"
+        ? "本地免 Key 已就绪"
+        : "API Key 已就绪";
 
   return (
     <section
@@ -503,7 +882,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <h1 className="v22-settings-title">系统设置</h1>
             <span className={`v22-status-badge ${keyBadgeReady ? "ok" : "warn"}`}>
               <span className="v22-dot" style={{ background: "currentColor" }} />
-              {keyBadgeReady ? "API Key 已就绪" : "API Key 未配置"}
+              {readyBadgeLabel}
             </span>
           </div>
 
@@ -521,6 +900,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </button>
             ))}
           </nav>
+
+          {onReopenOnboarding ? (
+            <div className="v22-rail-footer">
+              <button
+                type="button"
+                className="v22-rail-wizard-btn"
+                onClick={onReopenOnboarding}
+              >
+                重新打开 30 秒环境探测向导
+              </button>
+            </div>
+          ) : null}
         </aside>
 
         <div className="v22-settings-panel">
@@ -528,7 +919,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="v22-card">
               <div className="v22-card-head">
                 <div>
-                  <h2 className="v22-card-title">大模型 API</h2>
+                  <h2 className="v22-card-title">大模型 API 与汇报文风</h2>
                   <p className="v22-card-desc">
                     仅在你点击「生成日报」或开启夜间定时编译时调用。本地记录扫描本身完全免费、离线运行。
                   </p>
@@ -538,22 +929,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div className="v22-field-group">
                 <span className="v22-label">快速预设</span>
                 <div className="preset-row" style={{ marginBottom: 0 }}>
-                  {GATEWAY_PRESETS.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className={`preset-btn ${
-                        provider === p.provider && baseUrl.trim() === p.base_url ? "active" : ""
-                      }`}
-                      onClick={() => {
-                        setProvider(p.provider);
-                        setBaseUrl(p.base_url);
-                        setModelFolio(p.model_folio);
-                      }}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+                  {GATEWAY_PRESETS.map((p) => {
+                    const active =
+                      p.provider === "local_cli"
+                        ? provider === "local_cli"
+                        : provider === p.provider && baseUrl.trim() === p.base_url;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`preset-btn ${active ? "active" : ""}`}
+                        onClick={() => {
+                          setProvider(p.provider);
+                          if (p.provider === "local_cli") {
+                            setLocalCliCommand((curr) => (curr || "codex").trim() || "codex");
+                          } else {
+                            setBaseUrl(p.base_url);
+                            setModelFolio(p.model_folio);
+                          }
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -568,8 +967,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     value={provider}
                     onChange={(e) => setProvider(e.target.value)}
                   >
-                    <option value="openai_compatible">OpenAI 兼容网关</option>
+                    <option value="local_cli">本机 CLI（免 Key）</option>
+                    <option value="anthropic_native">Anthropic Claude 原生接口</option>
                     <option value="gemini_native">Gemini 原生接口</option>
+                    <option value="openai_compatible">OpenAI 兼容网关 / Ollama</option>
+                    <option value="offline">暂不启用模型（离线）</option>
                   </select>
                 </div>
                 <div>
@@ -588,56 +990,144 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </div>
               </div>
 
-              <div className="v22-grid-2">
-                <div>
-                  <label className="v22-label" htmlFor="gw-base-url">
-                    Base URL
-                  </label>
-                  <input
-                    id="gw-base-url"
-                    type="text"
-                    className="v22-input mono"
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    placeholder="https://api.example.com/v1"
-                  />
-                </div>
-                <div>
-                  <label className="v22-label" htmlFor="gw-model">
-                    模型名称
-                  </label>
-                  <input
-                    id="gw-model"
-                    type="text"
-                    className="v22-input mono"
-                    value={modelFolio}
-                    onChange={(e) => setModelFolio(e.target.value)}
-                    placeholder="deepseek-chat / gemini-2.5-flash"
-                  />
+              {isLocalCli ? (
+                <>
+                  <div className="v22-field-group">
+                    <span className="v22-label">本机命令行工具（local_cli_command）</span>
+                    <div
+                      className="v22-style-grid"
+                      role="radiogroup"
+                      aria-label="选择本机命令行工具"
+                    >
+                      {LOCAL_CLI_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={localCliCommand === opt.id}
+                          className={`v22-style-card ${localCliCommand === opt.id ? "active" : ""}`}
+                          onClick={() => setLocalCliCommand(opt.id)}
+                        >
+                          <span className="v22-style-title mono">{opt.label}</span>
+                          <span className="v22-style-desc">{opt.desc}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="v22-notice info">
+                    直接调用本机已登录的命令行工具编译日报，无需填写 API Key
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="v22-grid-2">
+                    <div>
+                      <label className="v22-label" htmlFor="gw-base-url">
+                        Base URL
+                      </label>
+                      <input
+                        id="gw-base-url"
+                        type="text"
+                        className="v22-input mono"
+                        value={baseUrl}
+                        onChange={(e) => setBaseUrl(e.target.value)}
+                        placeholder={
+                          provider === "anthropic_native"
+                            ? "https://api.anthropic.com"
+                            : provider === "gemini_native"
+                              ? "https://generativelanguage.googleapis.com"
+                              : "http://127.0.0.1:11434/v1"
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="v22-label" htmlFor="gw-model">
+                        模型名称
+                      </label>
+                      <input
+                        id="gw-model"
+                        type="text"
+                        className="v22-input mono"
+                        value={modelFolio}
+                        onChange={(e) => setModelFolio(e.target.value)}
+                        placeholder={
+                          provider === "anthropic_native"
+                            ? "claude-sonnet-4-20250514"
+                            : provider === "gemini_native"
+                              ? "gemini-2.5-flash"
+                              : "deepseek-chat / qwen2.5-coder:7b"
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="v22-label" htmlFor="gw-api-key">
+                      {isLocalOllama
+                        ? "API Key（本机地址免 Key，可留空）"
+                        : "API Key（留空则保持当前已存密钥）"}
+                    </label>
+                    <input
+                      id="gw-api-key"
+                      type="password"
+                      className="v22-input mono"
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                      placeholder={
+                        isLocalOllama
+                          ? "本地 localhost / 127.0.0.1 服务无需填写 API Key"
+                          : hasApiKey
+                            ? `已配置（来源：${keySource || "local"}），输入新密钥可覆盖`
+                            : "粘贴你的 API Key"
+                      }
+                      autoComplete="off"
+                    />
+                    <div className="v22-hint" style={{ marginTop: 6 }}>
+                      {isLocalOllama
+                        ? "检测到本地回环地址（localhost / 127.0.0.1 / ::1），连接本地 Ollama / LM Studio 等服务时无需填写 API Key。"
+                        : hasApiKey
+                          ? `当前已检测到密钥，来源：${keySource || "local_config"}。`
+                          : "尚未保存 API Key；密钥仅存放在本机配置中，不会回显明文。"}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="v22-subsection-divider" />
+
+              <div className="v22-field-group">
+                <span className="v22-label">汇报文风</span>
+                <div className="v22-style-grid" role="radiogroup" aria-label="汇报文风">
+                  {EDITORIAL_STYLE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={editorialStyle === opt.id}
+                      className={`v22-style-card ${editorialStyle === opt.id ? "active" : ""}`}
+                      onClick={() => setEditorialStyle(opt.id)}
+                    >
+                      <span className="v22-style-title">{opt.label}</span>
+                      <span className="v22-style-desc">{opt.desc}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
 
               <div>
-                <label className="v22-label" htmlFor="gw-api-key">
-                  API Key（留空则保持当前已存密钥）
+                <label className="v22-label" htmlFor="gw-custom-prompt">
+                  自定义附加编译指令（可选）
                 </label>
-                <input
-                  id="gw-api-key"
-                  type="password"
-                  className="v22-input mono"
-                  value={apiKeyDraft}
-                  onChange={(e) => setApiKeyDraft(e.target.value)}
-                  placeholder={
-                    hasApiKey
-                      ? `已配置（来源：${keySource || "local"}），输入新密钥可覆盖`
-                      : "粘贴你的 API Key"
-                  }
-                  autoComplete="off"
+                <textarea
+                  id="gw-custom-prompt"
+                  className="v22-textarea"
+                  rows={3}
+                  value={customCompilePrompt}
+                  onChange={(e) => setCustomCompilePrompt(e.target.value)}
+                  placeholder="自定义附加编译指令：突出性能指标，少写背景铺垫"
                 />
                 <div className="v22-hint" style={{ marginTop: 6 }}>
-                  {hasApiKey
-                    ? `当前已检测到密钥，来源：${keySource || "local_config"}。`
-                    : "尚未保存 API Key；密钥仅存放在本机配置中，不会回显明文。"}
+                  生成日报时会追加在系统指令末尾，可随时调整汇报侧重点；留空则使用所选文风默认风格。
                 </div>
               </div>
 
@@ -658,7 +1148,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   disabled={busy !== null}
                   onClick={handleSaveGateway}
                 >
-                  {busy === "gateway-save" ? "保存中…" : "保存 API 配置"}
+                  {busy === "gateway-save" ? "保存中…" : "保存 API 与文风配置"}
                 </button>
               </div>
             </div>
@@ -742,6 +1232,396 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   >
                     {busy === "sources-save" ? "保存中…" : "保存目录与身份配置"}
                   </button>
+                </div>
+              </div>
+
+              <div className="v22-card">
+                <div className="v22-card-head">
+                  <div>
+                    <h2 className="v22-card-title">数据源、文件规则与插件扩展</h2>
+                    <p className="v22-card-desc">
+                      默认只开启通用核心采集源。可按需配置通配符文件规则，或通过本地脚本插件扩展任意工具。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="v22-field-group">
+                  <span className="v22-label">核心采集源开关</span>
+                  <div className="v22-collector-grid">
+                    {CORE_COLLECTORS.map((col) => {
+                      const checked = enabledCollectors.includes(col.id);
+                      return (
+                        <label key={col.id} className={`v22-collector-card ${checked ? "active" : ""}`}>
+                          <div className="v22-toggle-copy">
+                            <div className="v22-collector-head">
+                              <span className="v22-toggle-title">{col.title}</span>
+                              <span className="v22-collector-code">{col.id}</span>
+                            </div>
+                            <div className="v22-toggle-desc">{col.desc}</div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            className="v22-switch-input"
+                            checked={checked}
+                            onChange={(e) => toggleCollector(col.id, e.target.checked)}
+                          />
+                          <span className="v22-switch-track" aria-hidden="true" />
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <details className="v22-niche-details">
+                  <summary className="v22-niche-summary">
+                    显示可选小众扩展源 (DSH / ZCode / 飞书 / 窗口焦点 / Harbor)
+                  </summary>
+                  <div className="v22-collector-grid v22-niche-body">
+                    {NICHE_COLLECTORS.map((col) => {
+                      const checked = enabledCollectors.includes(col.id);
+                      return (
+                        <label key={col.id} className={`v22-collector-card ${checked ? "active" : ""}`}>
+                          <div className="v22-toggle-copy">
+                            <div className="v22-collector-head">
+                              <span className="v22-toggle-title">{col.title}</span>
+                              <span className="v22-collector-code">{col.id}</span>
+                            </div>
+                            <div className="v22-toggle-desc">{col.desc}</div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            className="v22-switch-input"
+                            checked={checked}
+                            onChange={(e) => toggleCollector(col.id, e.target.checked)}
+                          />
+                          <span className="v22-switch-track" aria-hidden="true" />
+                        </label>
+                      );
+                    })}
+                  </div>
+                </details>
+
+                <div className="v22-subsection-divider" />
+
+                <div className="v22-field-group">
+                  <div className="v22-subhead-row">
+                    <div>
+                      <span className="v22-label" style={{ marginBottom: 2 }}>
+                        通用文件通配符规则 (file_rules)
+                      </span>
+                      <div className="v22-hint">
+                        匹配到的报告、评测结果会自动进入对应级别（A 产出 / B 过程 / C 线索）。
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="v22-rule-list">
+                    {fileRuleDrafts.map((rule, idx) => (
+                      <div key={rule.draftId} className={`v22-rule-row ${rule.enabled ? "" : "muted"}`}>
+                        <div className="v22-rule-top">
+                          <label className="v22-check-inline v22-rule-enable">
+                            <input
+                              type="checkbox"
+                              checked={rule.enabled}
+                              onChange={(e) =>
+                                setFileRuleDrafts((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, enabled: e.target.checked } : row
+                                  )
+                                )
+                              }
+                            />
+                            <span>启用</span>
+                          </label>
+                          <input
+                            type="text"
+                            className="v22-input"
+                            value={rule.label}
+                            placeholder="规则说明，如：评测与验收 JSON"
+                            onChange={(e) =>
+                              setFileRuleDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, label: e.target.value } : row
+                                )
+                              )
+                            }
+                          />
+                          <select
+                            className="v22-select mono"
+                            aria-label="规则级别"
+                            value={rule.tier}
+                            onChange={(e) => {
+                              const nextTier =
+                                e.target.value === "B" || e.target.value === "C"
+                                  ? e.target.value
+                                  : "A";
+                              setFileRuleDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, tier: nextTier } : row
+                                )
+                              );
+                            }}
+                          >
+                            <option value="A">Tier A 产出</option>
+                            <option value="B">Tier B 过程</option>
+                            <option value="C">Tier C 线索</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="v22-btn-sm danger"
+                            onClick={() =>
+                              setFileRuleDrafts((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            删除
+                          </button>
+                        </div>
+                        <div className="v22-grid-2">
+                          <input
+                            type="text"
+                            className="v22-input mono"
+                            value={rule.glob}
+                            placeholder="通配符，如：**/reports/*.md"
+                            onChange={(e) =>
+                              setFileRuleDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, glob: e.target.value } : row
+                                )
+                              )
+                            }
+                          />
+                          <input
+                            type="text"
+                            className="v22-input mono"
+                            value={rule.root}
+                            placeholder="留空表示扫活跃工程仓"
+                            onChange={(e) =>
+                              setFileRuleDrafts((prev) =>
+                                prev.map((row, i) =>
+                                  i === idx ? { ...row, root: e.target.value } : row
+                                )
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                    ))}
+                    {fileRuleDrafts.length === 0 ? (
+                      <div className="v22-hint">暂无文件规则，点击下方按钮新增或恢复默认规则。</div>
+                    ) : null}
+                  </div>
+                </div>
+
+                {rulesMsg ? <div className={`v22-notice ${rulesMsg.kind}`}>{rulesMsg.text}</div> : null}
+
+                <div className="v22-actions-row">
+                  <button
+                    type="button"
+                    className="v22-btn-sm"
+                    onClick={() =>
+                      setFileRuleDrafts((prev) => {
+                        const uid = `custom-${Date.now().toString(36)}-${prev.length + 1}`;
+                        return [
+                          ...prev,
+                          {
+                            draftId: uid,
+                            id: uid,
+                            label: "自定义文件规则",
+                            root: "",
+                            glob: "**/reports/*.md",
+                            tier: "A",
+                            enabled: true,
+                          },
+                        ];
+                      })
+                    }
+                  >
+                    + 新增文件规则
+                  </button>
+                  <button
+                    type="button"
+                    className="v22-btn-sm"
+                    onClick={() => setFileRuleDrafts(toFileRuleDrafts(DEFAULT_FILE_RULES))}
+                  >
+                    恢复默认规则
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-action solid"
+                    disabled={busy !== null}
+                    onClick={handleSaveCollectorsAndRules}
+                  >
+                    {busy === "rules-save" ? "保存中…" : "保存数据源与规则配置"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="v22-card">
+                <div className="v22-card-head">
+                  <div>
+                    <h2 className="v22-card-title">本地脚本插件工作台</h2>
+                    <p className="v22-card-desc">
+                      插件目录：
+                      <code className="v22-inline-code">{pluginsDir}</code>
+                      。把可执行脚本放进这里就能扩展任何数据源。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="v22-btn-sm"
+                    disabled={pluginsLoading}
+                    onClick={loadPlugins}
+                  >
+                    {pluginsLoading ? "刷新中…" : "刷新插件"}
+                  </button>
+                </div>
+
+                <div className="v22-notice info">
+                  JSONL 协议：脚本向 stdout 逐行输出{" "}
+                  <code className="v22-inline-code">
+                    {`{"title":"标题","excerpt":"摘要","project":"项目","tier":"A"}`}
+                  </code>
+                  （运行时自动传入 <code className="v22-inline-code">TACIT_SINCE</code> /{" "}
+                  <code className="v22-inline-code">TACIT_UNTIL</code>）。
+                </div>
+
+                <div className="v22-field-group">
+                  <span className="v22-label">一键安装官方只读模板</span>
+                  <div className="v22-actions-row">
+                    {PLUGIN_TEMPLATE_BUTTONS.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        className="v22-btn-sm"
+                        disabled={busy !== null}
+                        onClick={() => handleInstallTemplate(tpl.id, tpl.label)}
+                      >
+                        {busy === `tpl-${tpl.id}` ? "安装中…" : tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {pluginMsg ? <div className={`v22-notice ${pluginMsg.kind}`}>{pluginMsg.text}</div> : null}
+
+                {pluginsList.length > 0 ? (
+                  <div className="v22-plugin-list">
+                    {pluginsList.map((pl) => {
+                      const isEnabled = !disabledPlugins.includes(pl.id) && pl.enabled !== false;
+                      const dryRun = pluginDryRuns[pl.id];
+                      const isRunning = dryRunningId === pl.id;
+                      return (
+                        <div key={pl.id} className="v22-plugin-item">
+                          <div className="v22-plugin-row">
+                            <div className="v22-plugin-meta">
+                              <div className="v22-plugin-title-line">
+                                <span className="v22-plugin-name">{pl.filename || pl.id}</span>
+                                <span className="v22-plugin-size">{formatBytes(pl.size_bytes)}</span>
+                                {!isEnabled ? (
+                                  <span className="v22-doctor-tag warn">已停用</span>
+                                ) : null}
+                              </div>
+                              <div className="v22-toggle-desc">
+                                {pl.description || pl.path}
+                              </div>
+                            </div>
+                            <div className="v22-plugin-actions">
+                              <button
+                                type="button"
+                                className="v22-btn-sm"
+                                disabled={isRunning}
+                                onClick={() => handleDryRunPlugin(pl.id)}
+                              >
+                                {isRunning ? "试跑中…" : "▶ 试跑预览"}
+                              </button>
+                              <label className="v22-plugin-switch" title={isEnabled ? "停用插件" : "启用插件"}>
+                                <input
+                                  type="checkbox"
+                                  className="v22-switch-input"
+                                  checked={isEnabled}
+                                  disabled={busy === `plugin-toggle-${pl.id}`}
+                                  onChange={(e) => handleTogglePlugin(pl.id, e.target.checked)}
+                                />
+                                <span className="v22-switch-track" aria-hidden="true" />
+                              </label>
+                            </div>
+                          </div>
+
+                          {dryRun ? (
+                            <div className={`v22-dryrun-box ${dryRun.ok ? "ok" : "err"}`}>
+                              <div className="v22-dryrun-head">
+                                <span>
+                                  {dryRun.ok ? "✓ 试跑成功" : "× 试跑异常"} · 捕获{" "}
+                                  <strong>{dryRun.events_count}</strong> 条 · 耗时{" "}
+                                  <strong>{dryRun.elapsed_ms}</strong> ms
+                                </span>
+                              </div>
+                              {dryRun.stderr ? (
+                                <pre className="v22-dryrun-stderr">{dryRun.stderr}</pre>
+                              ) : null}
+                              {dryRun.sample_events && dryRun.sample_events.length > 0 ? (
+                                <div className="v22-dryrun-samples">
+                                  {dryRun.sample_events.slice(0, 5).map((ev, i) => (
+                                    <div key={ev.event_id || i} className="v22-dryrun-sample">
+                                      <span
+                                        className={`v22-tier-badge tier-${(ev.tier || "B").toLowerCase()}`}
+                                      >
+                                        {ev.tier || "B"}
+                                      </span>
+                                      <span className="v22-dryrun-sample-title">{ev.title}</span>
+                                      {ev.project ? (
+                                        <span className="v22-ev-project">{ev.project}</span>
+                                      ) : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="v22-hint">近 3 天未输出事件（脚本运行正常或本地暂无数据）。</div>
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="v22-empty" style={{ padding: "22px 16px" }}>
+                    {pluginsLoading
+                      ? "正在读取插件目录…"
+                      : "暂未安装本地插件。可点击上方按钮一键安装模板，或把自定义 .py / .sh 脚本放入插件目录。"}
+                  </div>
+                )}
+              </div>
+
+              <div className="v22-card">
+                <div className="v22-card-head">
+                  <div>
+                    <h2 className="v22-card-title">终端与 HTTP 随手投递速查</h2>
+                    <p className="v22-card-desc">
+                      不用打开浏览器也能随时看进度、记一笔，或从 CI 与外部脚本直接写入当天数据底座。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="v22-snippet-list">
+                  {QUICK_INGEST_SNIPPETS.map((snip) => (
+                    <div key={snip.id} className="v22-snippet-row">
+                      <div className="v22-snippet-top">
+                        <div>
+                          <div className="v22-toggle-title">{snip.label}</div>
+                          <div className="v22-toggle-desc">{snip.desc}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="v22-btn-sm"
+                          onClick={() => handleCopySnippet(snip.id, snip.cmd)}
+                        >
+                          {copiedSnippetId === snip.id ? "✓ 已复制" : "复制"}
+                        </button>
+                      </div>
+                      <pre className="v22-snippet-code">{snip.cmd}</pre>
+                    </div>
+                  ))}
                 </div>
               </div>
 

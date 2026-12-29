@@ -4,14 +4,61 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
 DEFAULT_PROJECT_ROOTS: list[str] = []
 
 DEFAULT_OBSIDIAN_VAULTS: list[str] = []
+
+DEFAULT_ENABLED_COLLECTORS: list[str] = [
+    "git",
+    "claude_code",
+    "codex",
+    "agy",
+    "inbox",
+    "file_rules",
+    "plugins",
+]
+
+DEFAULT_FILE_RULES: list[dict[str, Any]] = [
+    {
+        "id": "reports-json",
+        "label": "评测与验收 JSON",
+        "root": "",
+        "glob": "**/reports/*.json",
+        "tier": "A",
+        "enabled": True,
+    },
+    {
+        "id": "reports-md",
+        "label": "技术与复盘报告 MD",
+        "root": "",
+        "glob": "**/reports/*.md",
+        "tier": "A",
+        "enabled": True,
+    },
+    {
+        "id": "benchmarks",
+        "label": "基准压测结果",
+        "root": "",
+        "glob": "**/benchmark*.json",
+        "tier": "A",
+        "enabled": True,
+    },
+    {
+        "id": "eval-result",
+        "label": "任务运行结果 result.json",
+        "root": "",
+        "glob": "**/result.json",
+        "tier": "A",
+        "enabled": True,
+    },
+]
 
 DEFAULT_WORKSPACE_PARENTS = [
     "~/Projects",
@@ -34,6 +81,7 @@ DEFAULT_SILENT_FILTER_KEYWORDS = [
 
 ENV_API_KEY_CANDIDATES = (
     "TACIT_API_KEY",
+    "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
     "DEEPSEEK_API_KEY",
     "OPENAI_API_KEY",
@@ -188,8 +236,18 @@ def get_folios_dir() -> Path:
     return get_tacit_home() / "folios"
 
 
+def get_plugins_dir() -> Path:
+    return get_tacit_home() / "plugins"
+
+
 class GatewayConfig(BaseModel):
-    provider: Literal["openai_compatible", "gemini_native", "local_cli", "offline"] = "openai_compatible"
+    provider: Literal[
+        "openai_compatible",
+        "gemini_native",
+        "anthropic_native",
+        "local_cli",
+        "offline",
+    ] = "openai_compatible"
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
     local_cli_command: str = "codex"
@@ -235,6 +293,15 @@ class TrackConfigItem(BaseModel):
         return cleaned
 
 
+class FileRuleConfig(BaseModel):
+    id: str
+    label: str
+    root: str = ""
+    glob: str
+    tier: Literal["A", "B", "C"] = "A"
+    enabled: bool = True
+
+
 class PrivacyExclusionWindow(BaseModel):
     id: str
     start_at: str
@@ -273,6 +340,15 @@ class TacitConfig(BaseModel):
     tracks: list[TrackConfigItem] = Field(
         default_factory=lambda: [TrackConfigItem.model_validate(t) for t in DEFAULT_TRACKS]
     )
+    enabled_collectors: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_ENABLED_COLLECTORS)
+    )
+    file_rules: list[FileRuleConfig] = Field(
+        default_factory=lambda: [FileRuleConfig.model_validate(r) for r in DEFAULT_FILE_RULES]
+    )
+    disabled_plugins: list[str] = Field(default_factory=list)
+    editorial_style: Literal["press", "concise", "english"] = "press"
+    custom_compile_prompt: str = ""
     auto_scan_enabled: bool = True
     auto_scan_interval_minutes: int = Field(default=30, ge=5, le=360)
     auto_compile_nightly: bool = False
@@ -283,9 +359,10 @@ class TacitConfig(BaseModel):
     def masked_dict(self) -> dict[str, Any]:
         data = self.model_dump()
         raw_key = data["gateway"]["api_key"]
-        resolved_key, key_source = resolve_runtime_api_key(self)
-        data["gateway"]["has_api_key"] = bool(resolved_key)
+        ready, key_source = resolve_gateway_readiness(self)
+        data["gateway"]["has_api_key"] = ready
         data["gateway"]["key_source"] = key_source
+        data["gateway"]["local_cli_command"] = self.gateway.local_cli_command
         if raw_key:
             data["gateway"]["api_key"] = (
                 f"{raw_key[:4]}••••{raw_key[-4:]}" if len(raw_key) > 10 else "••••••••"
@@ -293,6 +370,12 @@ class TacitConfig(BaseModel):
         else:
             data["gateway"]["api_key"] = ""
         return data
+
+
+def is_local_keyless_url(url: str) -> bool:
+    """Return True iff the endpoint URL targets a loopback host suitable for keyless local LLM servers."""
+    host = (urlparse((url or "").strip()).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 def resolve_runtime_api_key(cfg: TacitConfig) -> tuple[str, str]:
@@ -305,6 +388,19 @@ def resolve_runtime_api_key(cfg: TacitConfig) -> tuple[str, str]:
         if env_val:
             return env_val, f"env:{env_name}"
     return "", "none"
+
+
+def resolve_gateway_readiness(cfg: TacitConfig) -> tuple[bool, str]:
+    """Return (ready, source) for local CLI, saved/env API key, or keyless loopback OpenAI endpoint."""
+    if cfg.gateway.provider == "local_cli":
+        cmd = (cfg.gateway.local_cli_command or "codex").strip() or "codex"
+        return (True, f"cli:{cmd}") if shutil.which(cmd) else (False, "none")
+    resolved_key, key_source = resolve_runtime_api_key(cfg)
+    if resolved_key:
+        return True, key_source
+    if cfg.gateway.provider == "openai_compatible" and is_local_keyless_url(cfg.gateway.base_url):
+        return True, "local_endpoint"
+    return False, "none"
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -357,6 +453,7 @@ def build_v2_settings_dict(cfg: TacitConfig) -> dict[str, Any]:
     )
     return {
         "timezone": cfg.timezone,
+        "onboarding_completed": cfg.onboarding_completed,
         "collection_paused": cfg.collection_paused,
         "exclude_self_repo": cfg.exclude_self_repo,
         "silent_filter_enabled": cfg.silent_filter_enabled,
@@ -372,10 +469,17 @@ def build_v2_settings_dict(cfg: TacitConfig) -> dict[str, Any]:
         "auto_compile_nightly": cfg.auto_compile_nightly,
         "auto_compile_hour": cfg.auto_compile_hour,
         "tracks": tracks_list,
+        "enabled_collectors": list(cfg.enabled_collectors),
+        "file_rules": [r.model_dump() for r in cfg.file_rules],
+        "disabled_plugins": list(cfg.disabled_plugins),
+        "editorial_style": cfg.editorial_style,
+        "custom_compile_prompt": cfg.custom_compile_prompt,
+        "plugins_dir": str(get_plugins_dir()),
         "gateway": {
             "provider": gw["provider"],
             "base_url": gw["base_url"],
             "api_key": gw["api_key"],
+            "local_cli_command": cfg.gateway.local_cli_command,
             "model_folio": gw["model_folio"],
             "has_api_key": gw["has_api_key"],
             "key_source": gw["key_source"],

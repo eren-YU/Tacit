@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -27,8 +28,23 @@ from tacit.core.db import TacitDB
 from tacit.core.schemas import CollectorStatus, TraceEvent
 from tacit.security.guardrails import TZ, iso, parse_ts, redact
 from tacit.substrate.discovery import discover_project_roots
-from tacit.substrate.filters import filter_events_silently
+from tacit.substrate.filters import filter_events_with_audit
 from tacit.substrate.proofs import ProofArtifactCollector, StandaloneInboxCollector
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DEFAULT_ENABLED_COLLECTORS = (
+    "git",
+    "claude_code",
+    "codex",
+    "agy",
+    "inbox",
+    "file_rules",
+    "plugins",
+)
+_TIER_A_CAP = 80
+_TIER_B_CAP = 120
+_TIER_C_CAP = 40
+_FILTERED_CAP = 120
 
 
 def _tz(name: str) -> Any:
@@ -127,7 +143,138 @@ def _compute_spectrum(
     return segments[:10], int(round(total_hours * 60))
 
 
-def _serialize_event(ev: TraceEvent, tier: str) -> dict[str, Any]:
+def _read_json_safe(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _is_collector_enabled(source_name: str, enabled: set[str], cfg: TacitConfig) -> bool:
+    if source_name == "codex_memory":
+        return "codex" in enabled or "codex_memory" in enabled
+    if source_name == "proof":
+        return "file_rules" in enabled or "proof" in enabled
+    if source_name == "obsidian":
+        return "obsidian" in enabled and bool(cfg.obsidian_vaults)
+    return source_name in enabled
+
+
+def _canonical_digest_item(item: dict[str, Any]) -> dict[str, Any]:
+    curation = item.get("curation", "normal")
+    if curation == "star":
+        return {**item, "curation": "star"}
+    return {k: v for k, v in item.items() if k != "curation"}
+
+
+def _compute_bundle_sha256(
+    day: str,
+    proofs: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+    open_leads: list[dict[str, Any]],
+) -> str:
+    p_eff = [_canonical_digest_item(i) for i in proofs if i.get("curation") != "exclude"]
+    d_eff = [_canonical_digest_item(i) for i in decisions if i.get("curation") != "exclude"]
+    o_eff = [_canonical_digest_item(i) for i in open_leads if i.get("curation") != "exclude"]
+    digest_blob = json.dumps(
+        {"day": day, "p": p_eff, "d": d_eff, "o": o_eff},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(digest_blob.encode("utf-8")).hexdigest()
+
+
+def _cap_keeping_curated(rows: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    if len(rows) <= cap:
+        return rows
+    curated = [r for r in rows if r.get("curation") in {"star", "rescue"}]
+    rest = [r for r in rows if r.get("curation") not in {"star", "rescue"}]
+    keep_ids = {str(r.get("event_id") or "") for r in curated}
+    keep_ids.update(str(r.get("event_id") or "") for r in rest[: max(0, cap - len(curated))])
+    return [r for r in rows if str(r.get("event_id") or "") in keep_ids]
+
+
+def _classify_row_tier(row: dict[str, Any]) -> str:
+    existing = row.get("tier")
+    if existing in {"A", "B", "C"}:
+        return str(existing)
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    explicit = meta.get("tier")
+    if explicit in {"A", "B", "C"}:
+        return str(explicit)
+    if meta.get("unfinished"):
+        return "C"
+    source = str(row.get("source") or "")
+    kind = str(row.get("kind") or "")
+    if source in {"git", "harbor", "proof"} or kind in {"git_commit", "experiment_result"}:
+        return "A"
+    if kind in {"user_intent", "assistant_final", "meeting_decision", "tool_recovery", "note_modified"}:
+        return "B"
+    return "C"
+
+
+def _filtered_row_to_event_row(frow: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    if frow.get("drop_reason"):
+        meta["_rescued_from_drop_reason"] = str(frow["drop_reason"])
+    if frow.get("drop_label"):
+        meta["_rescued_from_drop_label"] = str(frow["drop_label"])
+    tier = _classify_row_tier(
+        {"source": frow.get("source", ""), "kind": frow.get("kind", ""), "metadata": meta}
+    )
+    return {
+        "event_id": str(frow.get("event_id") or ""),
+        "tier": tier,
+        "source": str(frow.get("source") or ""),
+        "kind": str(frow.get("kind") or ""),
+        "occurred_at": str(frow.get("occurred_at") or ""),
+        "project": str(frow.get("project") or "general"),
+        "title": redact(str(frow.get("title") or ""))[:160],
+        "excerpt": redact(str(frow.get("excerpt") or ""))[:1400],
+        "source_ref": redact(str(frow.get("source_ref") or ""))[:240],
+        "time_basis": "event_timestamp",
+        "metadata": meta,
+        "curation": "rescue",
+    }
+
+
+def _event_row_to_dropped_row(row: dict[str, Any], day: str) -> dict[str, Any]:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return {
+        "event_id": str(row.get("event_id") or ""),
+        "source": str(row.get("source") or ""),
+        "kind": str(row.get("kind") or ""),
+        "occurred_at": str(row.get("occurred_at") or ""),
+        "day": day,
+        "project": str(row.get("project") or ""),
+        "title": redact(str(row.get("title") or ""))[:160],
+        "excerpt": redact(str(row.get("excerpt") or ""))[:600],
+        "source_ref": redact(str(row.get("source_ref") or ""))[:200],
+        "drop_reason": str(meta.get("_rescued_from_drop_reason") or "ephemeral_noise"),
+        "drop_label": str(meta.get("_rescued_from_drop_label") or "工具调用过程噪音"),
+    }
+
+
+def _row_to_spectrum_event(row: dict[str, Any], day: str) -> TraceEvent:
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return TraceEvent(
+        event_id=str(row.get("event_id") or ""),
+        source=str(row.get("source") or ""),
+        kind=str(row.get("kind") or ""),
+        occurred_at=str(row.get("occurred_at") or ""),
+        day=day,
+        project=str(row.get("project") or ""),
+        title=str(row.get("title") or ""),
+        excerpt=str(row.get("excerpt") or ""),
+        source_ref=str(row.get("source_ref") or ""),
+        time_basis=str(row.get("time_basis") or "event_timestamp"),
+        metadata=meta,
+    )
+
+
+def _serialize_event(ev: TraceEvent, tier: str, curation: str = "normal") -> dict[str, Any]:
     return {
         "event_id": ev.event_id,
         "tier": tier,
@@ -140,6 +287,7 @@ def _serialize_event(ev: TraceEvent, tier: str) -> dict[str, Any]:
         "source_ref": redact(ev.source_ref)[:240],
         "time_basis": ev.time_basis,
         "metadata": ev.metadata,
+        "curation": curation,
     }
 
 
@@ -207,15 +355,32 @@ class SubstrateBundler:
             exclusions=self.config.privacy_exclusions,
         )
 
-        # Stage 1: Session, Feishu & standalone inbox collectors.
+        # Stage 1: Session, Feishu, standalone inbox, Obsidian & local script plugin collectors.
+        enabled = set(getattr(self.config, "enabled_collectors", _DEFAULT_ENABLED_COLLECTORS))
         external, _missing = _discover_external_collectors()
         stage1_collectors: list[BaseCollector] = [
-            *external,
-            FeishuCollector(),
-            StandaloneInboxCollector(),
+            col
+            for col in external
+            if _is_collector_enabled(
+                getattr(col, "source_name", getattr(col, "source", "")),
+                enabled,
+                self.config,
+            )
         ]
-        if self.config.obsidian_vaults:
+        if _is_collector_enabled("feishu", enabled, self.config):
+            stage1_collectors.append(FeishuCollector())
+        if _is_collector_enabled("inbox", enabled, self.config):
+            stage1_collectors.append(StandaloneInboxCollector())
+        if _is_collector_enabled("obsidian", enabled, self.config):
             stage1_collectors.append(ObsidianCollector())
+        if _is_collector_enabled("focus", enabled, self.config):
+            from tacit.collectors.focus_probe import FocusProbeCollector
+
+            stage1_collectors.append(FocusProbeCollector())
+        if _is_collector_enabled("plugins", enabled, self.config):
+            from tacit.substrate.plugins import ScriptPluginCollector
+
+            stage1_collectors.append(ScriptPluginCollector())
 
         raw_events: list[TraceEvent] = []
         statuses: list[CollectorStatus] = []
@@ -243,13 +408,48 @@ class SubstrateBundler:
             deadline_monotonic=t0 + max(20, int(self.config.collector_max_seconds)),
             exclusions=self.config.privacy_exclusions,
         )
-        for col in (GitCollector(), HarborCollector(), ProofArtifactCollector()):
+        stage2_collectors: list[BaseCollector] = []
+        if _is_collector_enabled("git", enabled, self.config):
+            stage2_collectors.append(GitCollector())
+        if _is_collector_enabled("harbor", enabled, self.config):
+            stage2_collectors.append(HarborCollector())
+        if _is_collector_enabled("proof", enabled, self.config):
+            stage2_collectors.append(ProofArtifactCollector())
+        for col in stage2_collectors:
             evs, st = self._run_collector(col, stage2_ctx)
             raw_events.extend(evs)
             statuses.append(st)
 
-        # Stage 3: Silent collection-layer filtering + redaction.
-        clean_events, filter_stats = filter_events_silently(raw_events, self.config, repo_root=self_repo)
+        # Merge persisted manual ingest events in [start, now] so they survive rescans.
+        start_day = start.strftime("%Y-%m-%d")
+        end_day = now.strftime("%Y-%m-%d")
+        persisted_ingest = self.db.get_events(source="ingest", limit=5000)
+        seen_raw_ids = {ev.event_id for ev in raw_events}
+        for ev in persisted_ingest:
+            ev_day = ev.day or ev.occurred_at[:10]
+            if start_day <= ev_day <= end_day and ev.event_id not in seen_raw_ids:
+                raw_events.append(ev)
+                seen_raw_ids.add(ev.event_id)
+
+        # Gather day curation maps & rescued IDs across the scan window.
+        day_curations: dict[str, dict[str, str]] = {}
+        rescued_ids: set[str] = set()
+        cursor_d = start.date()
+        end_d = now.date()
+        while cursor_d <= end_d:
+            d_str = cursor_d.strftime("%Y-%m-%d")
+            cmap = self.db.get_day_curation(d_str)
+            day_curations[d_str] = cmap
+            rescued_ids.update(eid for eid, act in cmap.items() if act in {"rescue", "star"})
+            cursor_d += timedelta(days=1)
+
+        # Stage 3: Silent collection-layer filtering with audit trail + redaction.
+        clean_events, dropped_rows, filter_stats = filter_events_with_audit(
+            raw_events,
+            self.config,
+            repo_root=self_repo,
+            rescued_ids=rescued_ids,
+        )
 
         # Persist statuses & clean events to SQLite (preserving existing DB hygiene).
         new_events = self.db.upsert_events(clean_events)
@@ -259,8 +459,18 @@ class SubstrateBundler:
         # Group by day and freeze immutable bundles.
         by_day: dict[str, list[TraceEvent]] = defaultdict(list)
         for ev in clean_events:
-            if ev.day and ev.day >= start.strftime("%Y-%m-%d"):
+            if ev.day and ev.day >= start_day:
                 by_day[ev.day].append(ev)
+
+        dropped_by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in dropped_rows:
+            r_day = str(row.get("day") or "")
+            if start_day <= r_day <= end_day:
+                dropped_by_day[r_day].append(row)
+
+        # Persist filtered.json even for noise-only days in the window so users can audit & rescue them.
+        for noise_day in sorted(set(dropped_by_day.keys()) - set(by_day.keys())):
+            _write_private_json(bundles_root / noise_day / "filtered.json", dropped_by_day[noise_day][:_FILTERED_CAP])
 
         coverage_summary = {
             st.source: {
@@ -276,16 +486,21 @@ class SubstrateBundler:
 
         for day in sorted(by_day.keys(), reverse=True):
             day_evs = sorted(by_day[day], key=lambda e: e.occurred_at)
+            day_curation = day_curations.get(day) or self.db.get_day_curation(day)
             proofs: list[dict[str, Any]] = []
             decisions: list[dict[str, Any]] = []
             open_leads: list[dict[str, Any]] = []
+            active_evs: list[TraceEvent] = []
             projects: set[str] = set()
             source_counts: dict[str, int] = defaultdict(int)
 
             for ev in day_evs:
                 tier = _classify_tier(ev)
-                row = _serialize_event(ev, tier)
+                curation = day_curation.get(ev.event_id, "normal")
+                row = _serialize_event(ev, tier, curation=curation)
                 source_counts[ev.source] += 1
+                if curation != "exclude":
+                    active_evs.append(ev)
                 proj_low = (ev.project or "").lower()
                 is_uncoupled_vault = (
                     not self.config.obsidian_vaults
@@ -297,7 +512,7 @@ class SubstrateBundler:
                 )
                 if is_uncoupled_vault:
                     row["project"] = "general"
-                elif ev.project and ev.project != "general":
+                elif ev.project and ev.project != "general" and curation != "exclude":
                     projects.add(ev.project)
                 if tier == "A":
                     proofs.append(row)
@@ -306,18 +521,16 @@ class SubstrateBundler:
                 else:
                     open_leads.append(row)
 
-            # Cap bundle payloads cleanly so LLM compilation stays razor-focused & cost-efficient.
-            proofs_capped = proofs[:80]
-            decisions_capped = decisions[:120]
-            open_leads_capped = open_leads[:40]
-            spectrum, flow_minutes = _compute_spectrum(day_evs, tz, tracks=self.config.tracks)
-
-            digest_blob = json.dumps(
-                {"day": day, "p": proofs_capped, "d": decisions_capped, "o": open_leads_capped},
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            bundle_sha256 = hashlib.sha256(digest_blob.encode("utf-8")).hexdigest()
+            # Cap bundle payloads cleanly while preserving starred/rescued items.
+            proofs_capped = _cap_keeping_curated(proofs, _TIER_A_CAP)
+            decisions_capped = _cap_keeping_curated(decisions, _TIER_B_CAP)
+            open_leads_capped = _cap_keeping_curated(open_leads, _TIER_C_CAP)
+            filtered_capped = dropped_by_day.get(day, [])[:_FILTERED_CAP]
+            all_capped = (*proofs_capped, *decisions_capped, *open_leads_capped)
+            starred_count = sum(1 for r in all_capped if r.get("curation") == "star")
+            excluded_count = sum(1 for r in all_capped if r.get("curation") == "exclude")
+            spectrum, flow_minutes = _compute_spectrum(active_evs, tz, tracks=self.config.tracks)
+            bundle_sha256 = _compute_bundle_sha256(day, proofs_capped, decisions_capped, open_leads_capped)
 
             manifest = {
                 "schema": "TacitBundleV2",
@@ -327,6 +540,9 @@ class SubstrateBundler:
                 "tier_b_count": len(decisions),
                 "tier_c_count": len(open_leads),
                 "total_clean_events": len(day_evs),
+                "filtered_count": len(filtered_capped),
+                "starred_count": starred_count,
+                "excluded_count": excluded_count,
                 "filtered_stats": filter_stats,
                 "projects": sorted(projects)[:12],
                 "sources": dict(source_counts),
@@ -341,6 +557,7 @@ class SubstrateBundler:
             _write_private_json(day_dir / "proofs.json", proofs_capped)
             _write_private_json(day_dir / "decisions.json", decisions_capped)
             _write_private_json(day_dir / "open_leads.json", open_leads_capped)
+            _write_private_json(day_dir / "filtered.json", filtered_capped)
             _write_private_json(day_dir / "coverage.json", coverage_summary)
 
             self.db.upsert_substrate_bundle(day, bundle_sha256, manifest, updated_iso)
@@ -363,3 +580,188 @@ class SubstrateBundler:
             "manifests": manifests,
             "collectors": [st.model_dump() for st in statuses],
         }
+
+    def refresh_single_day_bundle(self, day: str) -> dict[str, Any]:
+        """Re-apply curation and merge new ingest events for a single day without a full disk scan."""
+        clean_day = (day or "").strip()[:10]
+        if not _DAY_RE.match(clean_day):
+            raise ValueError(f"Invalid YYYY-MM-DD day: {day!r}")
+
+        tz = _tz(self.config.timezone)
+        updated_iso = iso(datetime.now(tz))
+        bundles_root = get_bundles_dir()
+        day_dir = bundles_root / clean_day
+
+        existing_manifest = (
+            _read_json_safe(day_dir / "manifest.json", None)
+            or self.db.get_substrate_bundle(clean_day)
+            or {}
+        )
+        if not isinstance(existing_manifest, dict):
+            existing_manifest = {}
+
+        existing_proofs = _read_json_safe(day_dir / "proofs.json", [])
+        existing_decisions = _read_json_safe(day_dir / "decisions.json", [])
+        existing_open_leads = _read_json_safe(day_dir / "open_leads.json", [])
+        existing_filtered = _read_json_safe(day_dir / "filtered.json", [])
+        existing_coverage = _read_json_safe(day_dir / "coverage.json", {})
+
+        if not isinstance(existing_proofs, list):
+            existing_proofs = []
+        if not isinstance(existing_decisions, list):
+            existing_decisions = []
+        if not isinstance(existing_open_leads, list):
+            existing_open_leads = []
+        if not isinstance(existing_filtered, list):
+            existing_filtered = []
+        if not isinstance(existing_coverage, dict):
+            existing_coverage = {}
+
+        day_curation = self.db.get_day_curation(clean_day)
+        db_events = self.db.get_events_for_day(clean_day)
+        db_by_id = {ev.event_id: ev for ev in db_events}
+
+        proofs: list[dict[str, Any]] = []
+        decisions: list[dict[str, Any]] = []
+        open_leads: list[dict[str, Any]] = []
+        new_filtered: list[dict[str, Any]] = []
+        seen_active_ids: set[str] = set()
+        seen_filtered_ids: set[str] = set()
+
+        def _append_to_tier(row: dict[str, Any]) -> None:
+            tier = _classify_row_tier(row)
+            row["tier"] = tier
+            if tier == "A":
+                proofs.append(row)
+            elif tier == "B":
+                decisions.append(row)
+            else:
+                open_leads.append(row)
+
+        for raw_row in (*existing_proofs, *existing_decisions, *existing_open_leads):
+            if not isinstance(raw_row, dict):
+                continue
+            eid = str(raw_row.get("event_id") or "")
+            if not eid or eid in seen_active_ids:
+                continue
+            row = dict(raw_row)
+            meta = dict(row["metadata"]) if isinstance(row.get("metadata"), dict) else {}
+            action = day_curation.get(eid, "normal")
+            if action == "normal" and "_rescued_from_drop_reason" in meta:
+                dropped_row = _event_row_to_dropped_row(row, clean_day)
+                if eid not in seen_filtered_ids:
+                    new_filtered.append(dropped_row)
+                    seen_filtered_ids.add(eid)
+                continue
+            row["metadata"] = meta
+            row["curation"] = action
+            seen_active_ids.add(eid)
+            _append_to_tier(row)
+
+        for raw_frow in existing_filtered:
+            if not isinstance(raw_frow, dict):
+                continue
+            eid = str(raw_frow.get("event_id") or "")
+            if not eid or eid in seen_active_ids or eid in seen_filtered_ids:
+                continue
+            if day_curation.get(eid) == "rescue":
+                if eid in db_by_id:
+                    ev = db_by_id[eid]
+                    tier = _classify_tier(ev)
+                    row = _serialize_event(ev, tier, curation="rescue")
+                    meta = dict(row["metadata"]) if isinstance(row.get("metadata"), dict) else {}
+                    if raw_frow.get("drop_reason"):
+                        meta["_rescued_from_drop_reason"] = str(raw_frow["drop_reason"])
+                    if raw_frow.get("drop_label"):
+                        meta["_rescued_from_drop_label"] = str(raw_frow["drop_label"])
+                    row["metadata"] = meta
+                else:
+                    row = _filtered_row_to_event_row(raw_frow)
+                seen_active_ids.add(eid)
+                _append_to_tier(row)
+            else:
+                new_filtered.append(dict(raw_frow))
+                seen_filtered_ids.add(eid)
+
+        for ev in db_events:
+            if ev.event_id in seen_active_ids:
+                continue
+            action = day_curation.get(ev.event_id, "normal")
+            if ev.source == "ingest" or action == "rescue":
+                tier = _classify_tier(ev)
+                row = _serialize_event(ev, tier, curation=action)
+                seen_active_ids.add(ev.event_id)
+                _append_to_tier(row)
+                if ev.event_id in seen_filtered_ids:
+                    new_filtered = [fr for fr in new_filtered if str(fr.get("event_id") or "") != ev.event_id]
+                    seen_filtered_ids.discard(ev.event_id)
+
+        proofs.sort(key=lambda r: str(r.get("occurred_at") or ""))
+        decisions.sort(key=lambda r: str(r.get("occurred_at") or ""))
+        open_leads.sort(key=lambda r: str(r.get("occurred_at") or ""))
+
+        proofs_capped = _cap_keeping_curated(proofs, _TIER_A_CAP)
+        decisions_capped = _cap_keeping_curated(decisions, _TIER_B_CAP)
+        open_leads_capped = _cap_keeping_curated(open_leads, _TIER_C_CAP)
+        filtered_capped = new_filtered[:_FILTERED_CAP]
+
+        all_rows = (*proofs, *decisions, *open_leads)
+        all_capped = (*proofs_capped, *decisions_capped, *open_leads_capped)
+        starred_count = sum(1 for r in all_capped if r.get("curation") == "star")
+        excluded_count = sum(1 for r in all_capped if r.get("curation") == "exclude")
+
+        projects: set[str] = set()
+        source_counts: dict[str, int] = defaultdict(int)
+        active_evs: list[TraceEvent] = []
+        for row in all_rows:
+            src = str(row.get("source") or "")
+            if src:
+                source_counts[src] += 1
+            proj = str(row.get("project") or "")
+            proj_low = proj.lower()
+            is_uncoupled_vault = (
+                not self.config.obsidian_vaults
+                and (
+                    "obsidian_vaults" in str(row.get("source_ref") or "").lower()
+                    or proj_low == "obsidian_vaults"
+                    or proj_low.endswith("_work_records")
+                )
+            )
+            if row.get("curation") != "exclude":
+                active_evs.append(_row_to_spectrum_event(row, clean_day))
+                if proj and proj != "general" and not is_uncoupled_vault:
+                    projects.add(proj)
+
+        spectrum, flow_minutes = _compute_spectrum(active_evs, tz, tracks=self.config.tracks)
+        bundle_sha256 = _compute_bundle_sha256(clean_day, proofs_capped, decisions_capped, open_leads_capped)
+
+        manifest = {
+            "schema": "TacitBundleV2",
+            "day": clean_day,
+            "bundle_sha256": bundle_sha256,
+            "tier_a_count": len(proofs),
+            "tier_b_count": len(decisions),
+            "tier_c_count": len(open_leads),
+            "total_clean_events": len(all_rows),
+            "filtered_count": len(filtered_capped),
+            "starred_count": starred_count,
+            "excluded_count": excluded_count,
+            "filtered_stats": existing_manifest.get("filtered_stats") or {},
+            "projects": sorted(projects)[:12],
+            "sources": dict(source_counts),
+            "spectrum": spectrum,
+            "flow_minutes": flow_minutes,
+            "updated_at": updated_iso,
+            "bundle_dir": str(day_dir),
+        }
+
+        _write_private_json(day_dir / "manifest.json", manifest)
+        _write_private_json(day_dir / "proofs.json", proofs_capped)
+        _write_private_json(day_dir / "decisions.json", decisions_capped)
+        _write_private_json(day_dir / "open_leads.json", open_leads_capped)
+        _write_private_json(day_dir / "filtered.json", filtered_capped)
+        if not (day_dir / "coverage.json").exists():
+            _write_private_json(day_dir / "coverage.json", existing_coverage)
+
+        self.db.upsert_substrate_bundle(clean_day, bundle_sha256, manifest, updated_iso)
+        return manifest

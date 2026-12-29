@@ -90,6 +90,19 @@ export interface FilteredStats {
   total_kept?: number;
 }
 
+export type CurationAction = "star" | "exclude" | "rescue" | "normal";
+
+export type EditorialStylePreset = "press" | "concise" | "english";
+
+export interface FileRuleConfigItem {
+  id: string;
+  label: string;
+  root: string;
+  glob: string;
+  tier: "A" | "B" | "C";
+  enabled: boolean;
+}
+
 export interface BundleManifestSummary {
   schema?: string;
   day: string;
@@ -98,6 +111,9 @@ export interface BundleManifestSummary {
   tier_b_count: number;
   tier_c_count: number;
   total_clean_events: number;
+  filtered_count?: number;
+  starred_count?: number;
+  excluded_count?: number;
   filtered_stats?: FilteredStats;
   projects: string[];
   sources: Record<string, number>;
@@ -118,22 +134,106 @@ export interface SubstrateEventRow {
   excerpt: string;
   source_ref: string;
   time_basis: string;
+  curation?: CurationAction;
   metadata?: Record<string, unknown>;
 }
 
+export interface FilteredEventRow {
+  event_id: string;
+  source: string;
+  kind: string;
+  occurred_at: string;
+  day: string;
+  project: string;
+  title: string;
+  excerpt: string;
+  source_ref: string;
+  drop_reason: string;
+  drop_label: string;
+}
+
+export interface DailyTodoItem {
+  todo_id: string;
+  day: string;
+  text: string;
+  project: string;
+  done: boolean;
+  source: string;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyTodoPayload {
+  day: string;
+  baton: string;
+  baton_from_day: string;
+  todos: DailyTodoItem[];
+}
+
 export interface SubstrateDayDetail {
-  manifest: BundleManifestSummary;
+  manifest: BundleManifestSummary | null;
   proofs: SubstrateEventRow[];
   decisions: SubstrateEventRow[];
   open_leads: SubstrateEventRow[];
+  filtered?: FilteredEventRow[];
+  curation?: Record<string, CurationAction>;
+  todos?: DailyTodoPayload;
   coverage: Record<string, { state: string; events_found: number; errors: string[]; limits: string }>;
 }
 
+export interface PluginScriptItem {
+  id: string;
+  filename: string;
+  path: string;
+  enabled: boolean;
+  description: string;
+  size_bytes: number;
+}
+
+export interface PluginTemplateItem {
+  id: string;
+  name: string;
+  filename: string;
+  description: string;
+}
+
+export interface PluginDryRunResult {
+  plugin_id: string;
+  ok: boolean;
+  events_count: number;
+  sample_events: SubstrateEventRow[];
+  stderr: string;
+  elapsed_ms: number;
+}
+
+export interface CompilePreviewPayload {
+  day: string;
+  bundle_sha256: string;
+  editorial_style: EditorialStylePreset;
+  custom_compile_prompt: string;
+  system_prompt: string;
+  counts: {
+    tier_a: number;
+    tier_b: number;
+    tier_c: number;
+    starred: number;
+    excluded: number;
+    filtered: number;
+  };
+  items: {
+    proofs: SubstrateEventRow[];
+    decisions: SubstrateEventRow[];
+    open_leads: SubstrateEventRow[];
+  };
+}
+
 export interface GatewayMasked {
-  provider: "openai_compatible" | "gemini_native" | "local_cli" | "offline";
+  provider: "openai_compatible" | "gemini_native" | "anthropic_native" | "local_cli" | "offline";
   base_url: string;
   api_key: string;
   model_folio: string;
+  local_cli_command?: string;
   has_api_key: boolean;
   key_source?: string;
   timeout_seconds?: number;
@@ -166,6 +266,13 @@ export interface V2Settings {
   auto_compile_hour: number;
   tracks: TrackConfigItem[];
   gateway: GatewayMasked;
+  enabled_collectors?: string[];
+  file_rules?: FileRuleConfigItem[];
+  disabled_plugins?: string[];
+  editorial_style?: EditorialStylePreset;
+  custom_compile_prompt?: string;
+  plugins_dir?: string;
+  onboarding_completed?: boolean;
 }
 
 export interface V2StateResponse {
@@ -180,6 +287,76 @@ export interface V2StateResponse {
   silent_filter_enabled: boolean;
   exclude_self_repo: boolean;
   last_substrate_scan_at: string;
+  onboarding_completed?: boolean;
+}
+
+export interface OnboardingWorkspaceCandidate {
+  path: string;
+  repo_count: number;
+  sample_repos: string[];
+  recommended: boolean;
+}
+
+export interface OnboardingToolCandidate {
+  id: string;
+  label: string;
+  detected: boolean;
+  kind: "builtin" | "plugin_template";
+  template_id: string;
+  detail: string;
+  recommended: boolean;
+}
+
+export interface OnboardingLlmCandidate {
+  id: string;
+  label: string;
+  provider: string;
+  base_url: string;
+  model_folio: string;
+  local_cli_command?: string;
+  ready: boolean;
+  source_note: string;
+}
+
+export interface OnboardingDetectResponse {
+  workspace_candidates: OnboardingWorkspaceCandidate[];
+  git_identity: { name: string; email: string };
+  detected_tools: OnboardingToolCandidate[];
+  llm_candidates: OnboardingLlmCandidate[];
+  recommended_llm_id: string;
+  already_completed: boolean;
+}
+
+export interface OnboardingCompletePayload {
+  workspace_parents?: string[] | null;
+  project_roots?: string[] | null;
+  git_author_name?: string | null;
+  git_author_email?: string | null;
+  enabled_collectors?: string[] | null;
+  install_plugin_templates?: string[];
+  gateway?: {
+    provider?: string;
+    base_url?: string;
+    model_folio?: string;
+    api_key?: string;
+    local_cli_command?: string;
+    timeout_seconds?: number;
+    keep_existing?: boolean;
+  } | null;
+  skip_llm?: boolean;
+  scan_days?: number;
+}
+
+export interface OnboardingCompleteResponse {
+  ok: boolean;
+  onboarding_completed: boolean;
+  scan_summary: {
+    clean_events: number;
+    bundles_built: number;
+    days_with_data: string[];
+  };
+  settings: V2Settings;
+  gateway: GatewayMasked;
 }
 
 export interface CrystallizeReportV2 {
@@ -345,6 +522,7 @@ export interface SettingsPageProps {
   onClose: () => void;
   onStateChanged: () => Promise<void>;
   onToast: (msg: string) => void;
+  onReopenOnboarding?: () => void;
 }
 
 export interface EvidenceDrawerProps {

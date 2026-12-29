@@ -8,7 +8,9 @@ import re
 import shutil
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -228,10 +230,37 @@ CREATE TABLE IF NOT EXISTS crystallizations_v2 (
     payload_json TEXT NOT NULL,
     compiled_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS event_curation (
+    day TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (day, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS daily_todos (
+    todo_id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    text TEXT NOT NULL,
+    project TEXT NOT NULL DEFAULT '',
+    done INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'manual',
+    position INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_todos_day ON daily_todos(day, position ASC, created_at ASC);
 """
 
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CURATION_ACTIONS = frozenset({"star", "exclude", "rescue"})
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _loads(raw: str | None, default: Any) -> Any:
@@ -451,6 +480,15 @@ class TacitDB:
         params.append(limit)
         with self._lock, self._conn() as conn:
             rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def get_events_for_day(self, day: str) -> list[TraceEvent]:
+        clean_day = day.strip()[:10]
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trace_events WHERE day = ? ORDER BY occurred_at ASC",
+                (clean_day,),
+            ).fetchall()
         return [self._row_to_event(r) for r in rows]
 
     def get_events_by_ids(self, event_ids: list[str]) -> list[TraceEvent]:
@@ -1483,6 +1521,14 @@ class TacitDB:
                 (s_day, e_day),
             ).rowcount
             conn.execute("DELETE FROM crystallizations_v2")
+            conn.execute(
+                "DELETE FROM event_curation WHERE day >= ? AND day <= ?",
+                (s_day, e_day),
+            )
+            conn.execute(
+                "DELETE FROM daily_todos WHERE day >= ? AND day <= ?",
+                (s_day, e_day),
+            )
             files_deleted = self._purge_v2_disk_artifacts(s_day, e_day)
             return {
                 "events_deleted": int(ev_del),
@@ -1531,8 +1577,211 @@ class TacitDB:
                 (start_day, end_day),
             )
             conn.execute("DELETE FROM crystallizations_v2")
+            conn.execute(
+                "DELETE FROM event_curation WHERE day >= ? AND day <= ?",
+                (start_day, end_day),
+            )
+            conn.execute(
+                "DELETE FROM daily_todos WHERE day >= ? AND day <= ?",
+                (start_day, end_day),
+            )
             self._purge_v2_disk_artifacts(start_day, end_day)
             return {
                 "events_deleted": int(ev_del),
                 "episodes_deleted": int(ep_del),
             }
+
+    # ── v2.3 Event Curation & Daily Todos ─────────────────────────────────────
+
+    def get_day_curation(self, day: str) -> dict[str, str]:
+        clean_day = day.strip()[:10]
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_id, action FROM event_curation
+                WHERE day = ? AND action IN ('star', 'exclude', 'rescue')
+                """,
+                (clean_day,),
+            ).fetchall()
+        return {str(r["event_id"]): str(r["action"]) for r in rows}
+
+    def set_event_curation(
+        self, day: str, event_id: str, action: str, updated_at: str
+    ) -> dict[str, str]:
+        clean_day = day.strip()[:10]
+        clean_event_id = event_id.strip()
+        clean_action = (action or "").strip().lower()
+        if not clean_event_id:
+            raise ValueError("event_id cannot be empty")
+        if clean_action != "normal" and clean_action not in _CURATION_ACTIONS:
+            raise ValueError(f"Unsupported curation action: {action!r}")
+
+        with self._lock, self._conn() as conn:
+            if clean_action == "normal":
+                conn.execute(
+                    "DELETE FROM event_curation WHERE day = ? AND event_id = ?",
+                    (clean_day, clean_event_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO event_curation (day, event_id, action, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(day, event_id) DO UPDATE SET
+                        action = excluded.action,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_day, clean_event_id, clean_action, updated_at or _now_iso()),
+                )
+            rows = conn.execute(
+                """
+                SELECT event_id, action FROM event_curation
+                WHERE day = ? AND action IN ('star', 'exclude', 'rescue')
+                """,
+                (clean_day,),
+            ).fetchall()
+        return {str(r["event_id"]): str(r["action"]) for r in rows}
+
+    @staticmethod
+    def _row_to_todo(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "todo_id": str(row["todo_id"]),
+            "day": str(row["day"]),
+            "text": str(row["text"]),
+            "project": str(row["project"]),
+            "done": bool(row["done"]),
+            "source": str(row["source"]),
+            "position": int(row["position"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_todos_for_day(self, day: str, include_carryover: bool = True) -> dict[str, Any]:
+        clean_day = day.strip()[:10]
+        carryover_baton = ""
+        from_day = ""
+        now_str = _now_iso()
+
+        try:
+            min_day = (datetime.strptime(clean_day, "%Y-%m-%d").date() - timedelta(days=7)).strftime(
+                "%Y-%m-%d"
+            )
+        except ValueError:
+            min_day = ""
+
+        with self._lock, self._conn() as conn:
+            if include_carryover:
+                folio_row = conn.execute(
+                    "SELECT day, folio_json FROM folios_v2 WHERE day < ? ORDER BY day DESC LIMIT 1",
+                    (clean_day,),
+                ).fetchone()
+                if folio_row is None:
+                    folio_row = conn.execute(
+                        "SELECT day, folio_json FROM folios_v2 ORDER BY day DESC LIMIT 1"
+                    ).fetchone()
+                if folio_row is not None:
+                    from_day = str(folio_row["day"])
+                    folio_obj = _loads(folio_row["folio_json"], {})
+                    if isinstance(folio_obj, dict):
+                        carryover_baton = str(folio_obj.get("nextFirstCut") or "").strip()
+                        if from_day < clean_day:
+                            loops = folio_obj.get("openLoops") or []
+                            for idx, raw_loop in enumerate(loops):
+                                loop_text = str(raw_loop or "").strip()
+                                if not loop_text:
+                                    continue
+                                todo_id = f"carry-{from_day}-{idx}"
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO daily_todos (
+                                        todo_id, day, text, project, done, source,
+                                        position, created_at, updated_at
+                                    ) VALUES (?, ?, ?, '', 0, 'carryover', ?, ?, ?)
+                                    """,
+                                    (todo_id, clean_day, loop_text, idx, now_str, now_str),
+                                )
+
+                rows = conn.execute(
+                    """
+                    SELECT * FROM daily_todos
+                    WHERE day = ?
+                       OR (? != '' AND day >= ? AND day < ? AND done = 0)
+                    ORDER BY
+                        CASE WHEN day = ? THEN 0 ELSE 1 END ASC,
+                        day DESC,
+                        position ASC,
+                        created_at ASC
+                    """,
+                    (clean_day, min_day, min_day, clean_day, clean_day),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM daily_todos WHERE day = ? ORDER BY position ASC, created_at ASC",
+                    (clean_day,),
+                ).fetchall()
+
+        return {
+            "day": clean_day,
+            "baton": carryover_baton,
+            "baton_from_day": from_day,
+            "todos": [self._row_to_todo(r) for r in rows],
+        }
+
+    def add_daily_todo(
+        self, day: str, text: str, project: str = "", source: str = "manual"
+    ) -> dict[str, Any]:
+        clean_day = day.strip()[:10]
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise ValueError("todo text cannot be empty")
+        clean_project = (project or "").strip()[:80]
+        clean_source = (source or "manual").strip()[:32]
+        todo_id = f"todo-{uuid.uuid4().hex[:12]}"
+        now_str = _now_iso()
+
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT MAX(position) AS mp FROM daily_todos WHERE day = ?",
+                (clean_day,),
+            ).fetchone()
+            next_pos = int(row["mp"]) + 1 if row and row["mp"] is not None else 0
+            conn.execute(
+                """
+                INSERT INTO daily_todos (
+                    todo_id, day, text, project, done, source,
+                    position, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (todo_id, clean_day, clean_text, clean_project, clean_source, next_pos, now_str, now_str),
+            )
+            inserted = conn.execute(
+                "SELECT * FROM daily_todos WHERE todo_id = ?", (todo_id,)
+            ).fetchone()
+        return self._row_to_todo(inserted)
+
+    def toggle_daily_todo(
+        self, todo_id: str, done: bool | None = None
+    ) -> dict[str, Any] | None:
+        clean_id = todo_id.strip()
+        now_str = _now_iso()
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_todos WHERE todo_id = ?", (clean_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            new_done = (0 if row["done"] else 1) if done is None else (1 if done else 0)
+            conn.execute(
+                "UPDATE daily_todos SET done = ?, updated_at = ? WHERE todo_id = ?",
+                (new_done, now_str, clean_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM daily_todos WHERE todo_id = ?", (clean_id,)
+            ).fetchone()
+        return self._row_to_todo(updated) if updated is not None else None
+
+    def delete_daily_todo(self, todo_id: str) -> bool:
+        clean_id = todo_id.strip()
+        with self._lock, self._conn() as conn:
+            cur = conn.execute("DELETE FROM daily_todos WHERE todo_id = ?", (clean_id,))
+            return cur.rowcount > 0

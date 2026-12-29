@@ -1,11 +1,25 @@
 import type {
+  BundleManifestSummary,
+  CompilePreviewPayload,
   CrystallizeReportV2,
+  CurationAction,
+  DailyTodoItem,
+  DailyTodoPayload,
   DoctorReport,
+  EditorialStylePreset,
+  FileRuleConfigItem,
   FolioDayV2,
   FolioSearchHit,
   GatewayMasked,
   IncinerateResult,
+  OnboardingCompletePayload,
+  OnboardingCompleteResponse,
+  OnboardingDetectResponse,
+  PluginDryRunResult,
+  PluginScriptItem,
+  PluginTemplateItem,
   SubstrateDayDetail,
+  SubstrateEventRow,
   TacitLawItem,
   TrackConfigItem,
   V2Settings,
@@ -64,11 +78,17 @@ export interface V2SettingsUpdatePatch {
   auto_compile_nightly?: boolean;
   auto_compile_hour?: number;
   tracks?: TrackConfigItem[];
+  enabled_collectors?: string[];
+  file_rules?: FileRuleConfigItem[];
+  disabled_plugins?: string[];
+  editorial_style?: EditorialStylePreset;
+  custom_compile_prompt?: string;
   gateway?: {
     provider?: string;
     base_url?: string;
     model_folio?: string;
     api_key?: string;
+    local_cli_command?: string;
     timeout_seconds?: number;
     keep_existing?: boolean;
   };
@@ -76,7 +96,69 @@ export interface V2SettingsUpdatePatch {
 
 export const folioApi = {
   getState: () => reqJson<V2StateResponse>("/api/v2/state"),
-  getSubstrateDay: (day: string) => reqJson<SubstrateDayDetail>(`/api/v2/substrate/${encodeURIComponent(day)}`),
+  getSubstrateDay: (day: string, includeEmpty = false) =>
+    reqJson<SubstrateDayDetail>(
+      `/api/v2/substrate/${encodeURIComponent(day)}${includeEmpty ? "?include_empty=true" : ""}`
+    ),
+  curateEvent: (day: string, event_id: string, action: CurationAction) =>
+    reqJson<SubstrateDayDetail>(`/api/v2/substrate/${encodeURIComponent(day)}/curate`, {
+      method: "POST",
+      body: JSON.stringify({ event_id, action }),
+    }),
+  previewCompileDay: (day: string) =>
+    reqJson<CompilePreviewPayload>(`/api/v2/folios/${encodeURIComponent(day)}/preview`),
+  ingestNote: (payload: {
+    text: string;
+    title?: string;
+    project?: string;
+    tier?: "A" | "B" | "C";
+    day?: string;
+    kind?: string;
+    occurred_at?: string;
+    source_ref?: string;
+  }) =>
+    reqJson<{ ok: boolean; event: SubstrateEventRow; manifest: BundleManifestSummary }>("/api/v2/ingest", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getTodos: (day?: string) => {
+    const suffix = day ? `?day=${encodeURIComponent(day)}` : "";
+    return reqJson<DailyTodoPayload>(`/api/v2/todos${suffix}`);
+  },
+  addTodo: (payload: { day?: string; text: string; project?: string }) =>
+    reqJson<{ todo?: DailyTodoItem } & Partial<DailyTodoItem>>("/api/v2/todos", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  toggleTodo: (todoId: string, done?: boolean) =>
+    reqJson<{ todo?: DailyTodoItem } & Partial<DailyTodoItem>>(
+      `/api/v2/todos/${encodeURIComponent(todoId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(done === undefined ? {} : { done }),
+      }
+    ),
+  deleteTodo: (todoId: string) =>
+    reqJson<{ ok: boolean; deleted?: boolean }>(`/api/v2/todos/${encodeURIComponent(todoId)}`, {
+      method: "DELETE",
+    }),
+  getPlugins: () =>
+    reqJson<{ plugins: PluginScriptItem[]; templates: PluginTemplateItem[]; plugins_dir: string }>(
+      "/api/v2/plugins"
+    ),
+  installPluginTemplate: (template_id: string) =>
+    reqJson<{ ok?: boolean; plugin?: PluginScriptItem; plugins?: PluginScriptItem[]; path?: string; id?: string; filename?: string }>(
+      "/api/v2/plugins/install-template",
+      {
+        method: "POST",
+        body: JSON.stringify({ template_id }),
+      }
+    ),
+  dryRunPlugin: (plugin_id: string, days = 3) =>
+    reqJson<PluginDryRunResult>(`/api/v2/plugins/${encodeURIComponent(plugin_id)}/dry-run`, {
+      method: "POST",
+      body: JSON.stringify({ days }),
+    }),
   scanSubstrate: (days = 7, rescan = false) =>
     reqJson<Record<string, unknown>>("/api/v2/substrate/scan", {
       method: "POST",
@@ -147,12 +229,19 @@ export const folioApi = {
     base_url?: string;
     model_folio?: string;
     api_key?: string;
+    local_cli_command?: string;
     timeout_seconds?: number;
     keep_existing?: boolean;
   }) =>
     reqJson<{ gateway: GatewayMasked }>("/api/v2/gateway", {
       method: "PUT",
       body: JSON.stringify(patch),
+    }),
+  detectOnboarding: () => reqJson<OnboardingDetectResponse>("/api/v2/onboarding/detect"),
+  completeOnboarding: (payload: OnboardingCompletePayload) =>
+    reqJson<OnboardingCompleteResponse>("/api/v2/onboarding/complete", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   testGateway: () =>
     reqJson<{ ok: boolean; provider: string; model: string; latency_ms: number; message: string }>(

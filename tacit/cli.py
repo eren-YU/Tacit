@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import webbrowser
 from typing import Any
 
 import typer
@@ -15,14 +17,75 @@ from rich.table import Table
 from tacit.api.app import create_app
 from tacit.core.config import get_config_path, get_db_path, get_tacit_home, load_config
 from tacit.core.db import TacitDB
+from tacit.daemon import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    browser_disabled,
+    daemon_status,
+    probe_health,
+    start_daemon,
+    stop_daemon,
+)
 
 app = typer.Typer(
     name="tacit",
     help="Tacit — Local-first Personal Cognitive Work OS & Tacit Knowledge Refinery.",
-    no_args_is_help=True,
+    no_args_is_help=False,
+    invoke_without_command=True,
     add_completion=False,
 )
 console = Console()
+
+
+def _format_daemon_panel(info: dict[str, Any]) -> Panel:
+    action = str(info.get("action") or "started")
+    status_label = "started" if action == "started" else "already running"
+    pid = info.get("pid")
+    pid_note = f" (pid {pid})" if pid else ""
+    url = str(info.get("url") or f"http://{DEFAULT_HOST}:{DEFAULT_PORT}")
+    log_path = str(info.get("log_path") or "")
+    body = (
+        f"[bold]URL:[/bold] [cyan]{url}[/cyan]\n"
+        f"[bold]Status:[/bold] [green]{status_label}[/green]{pid_note}\n"
+        f"[bold]Log:[/bold] [dim]{log_path}[/dim]\n\n"
+        "[bold]Quick commands:[/bold]\n"
+        "  [cyan]tacit today[/cyan]       Show baton, todos, and today's captured events\n"
+        "  [cyan]tacit log \"...\"[/cyan]   Record a quick manual work note\n"
+        "  [cyan]tacit stop[/cyan]        Stop the background Tacit server"
+    )
+    return Panel.fit(body, title="Tacit OS", border_style="cyan")
+
+
+def _schedule_browser_open(host: str, port: int) -> None:
+    if browser_disabled():
+        return
+    display_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host.strip("[]")
+    url = f"http://[{display_host}]:{port}" if ":" in display_host else f"http://{display_host}:{port}"
+
+    def _wait_and_open() -> None:
+        for _ in range(40):
+            if probe_health(host, port, timeout=0.4) is not None:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+                return
+            threading.Event().wait(0.15)
+
+    threading.Thread(target=_wait_and_open, daemon=True).start()
+
+
+@app.callback(invoke_without_command=True)
+def _root_callback(ctx: typer.Context) -> None:
+    """Launch the local Tacit daemon and open the workspace when invoked without a subcommand."""
+    if ctx.invoked_subcommand is not None:
+        return
+    try:
+        info = start_daemon(open_browser=True)
+    except RuntimeError as exc:
+        console.print(f"[bold red]Failed to start Tacit daemon:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(_format_daemon_panel(info))
 
 
 def _normalize_refine_output(
@@ -42,11 +105,37 @@ def _normalize_refine_output(
 
 
 @app.command()
-def serve(
-    host: str = typer.Option("127.0.0.1", help="Bind host address."),
-    port: int = typer.Option(7420, help="Bind port number."),
+def start(
+    host: str = typer.Option(DEFAULT_HOST, help="Bind host address."),
+    port: int = typer.Option(DEFAULT_PORT, help="Preferred bind port number."),
+    open_browser: bool = typer.Option(False, "--open/--no-open", help="Open the workspace URL in your browser."),
 ) -> None:
-    """Start the local Tacit FastAPI server and web workspace."""
+    """Start the detached user-space Tacit daemon (or reuse an existing server)."""
+    try:
+        info = start_daemon(host=host, port=port, open_browser=open_browser)
+    except RuntimeError as exc:
+        console.print(f"[bold red]Failed to start Tacit daemon:[/bold red]\n{exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(_format_daemon_panel(info))
+
+
+@app.command()
+def stop() -> None:
+    """Stop the managed user-space Tacit daemon."""
+    res = stop_daemon()
+    if res.get("stopped"):
+        console.print(f"[bold green]Stopped[/bold green] Tacit daemon (pid {res.get('pid')}).")
+    else:
+        console.print("[dim]Tacit daemon is not running (any stale state was cleaned).[/dim]")
+
+
+@app.command()
+def serve(
+    host: str = typer.Option(DEFAULT_HOST, help="Bind host address."),
+    port: int = typer.Option(DEFAULT_PORT, help="Bind port number."),
+    open_browser: bool = typer.Option(False, "--open/--no-open", help="Open the workspace URL in your browser."),
+) -> None:
+    """Start the local Tacit FastAPI server and web workspace in the foreground."""
     console.print(
         Panel.fit(
             f"[bold]Tacit OS[/bold] listening on [cyan]http://{host}:{port}[/cyan]\n"
@@ -54,10 +143,12 @@ def serve(
             border_style="cyan",
         )
     )
+    if open_browser:
+        _schedule_browser_open(host, port)
     uvicorn.run(create_app(), host=host, port=port, log_level="info")
 
 
-@app.command()
+@app.command(hidden=True)
 def scan(
     days: int = typer.Option(7, min=1, max=90, help="Lookback window in days."),
     rescan: bool = typer.Option(False, "--rescan", help="Ignore collector cursors and rescan."),
@@ -105,7 +196,7 @@ def scan(
     )
 
 
-@app.command()
+@app.command(hidden=True)
 def refine(
     days: int = typer.Option(7, min=1, max=90, help="Lookback window in days."),
     pack: str = typer.Option("ai-native-builder", help="Council pack ID."),
@@ -172,7 +263,15 @@ def status() -> None:
     table.add_column("Key", style="bold cyan")
     table.add_column("Value")
 
+    ds = daemon_status()
+    if ds["running"]:
+        mode = f"managed pid={ds['pid']}" if ds["managed"] else "unmanaged"
+        daemon_label = f"[green]running[/green] · {ds['url']} ({mode})"
+    else:
+        daemon_label = f"[dim]stopped[/dim] · {ds['url']}"
+
     table.add_row("TACIT_HOME", str(get_tacit_home()))
+    table.add_row("Daemon", daemon_label)
     table.add_row("Config Path", str(get_config_path()))
     table.add_row("Database Path", str(get_db_path()))
     table.add_row("Active Pack", cfg.active_pack_id)
@@ -201,7 +300,7 @@ def status() -> None:
     console.print(table)
 
 
-@app.command()
+@app.command(hidden=True)
 def packs() -> None:
     """List built-in and custom council packs."""
     from tacit.council.packs import list_packs
@@ -366,6 +465,199 @@ def doctor() -> None:
         table.add_row(str(item.get("name", "")), f"[{color}]{st}[/{color}]", str(item.get("detail", "")))
     console.print(table)
     console.print(f"[bold]Summary:[/bold] {report.get('summary', '')}")
+
+
+def _cli_today_str(cfg: Any) -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from tacit.security.guardrails import TZ
+
+    try:
+        tz = ZoneInfo(cfg.timezone)
+    except Exception:
+        tz = TZ
+    return datetime.now(tz).strftime("%Y-%m-%d")
+
+
+@app.command()
+def today(
+    rescan: bool = typer.Option(False, "--rescan", help="Force a 2-day substrate scan before displaying today."),
+) -> None:
+    """Show yesterday's baton, today's todo checklist, and live captured events."""
+    import json
+
+    from tacit.core.config import get_bundles_dir
+    from tacit.substrate.bundler import SubstrateBundler
+
+    cfg = load_config()
+    db = TacitDB()
+    today_day = _cli_today_str(cfg)
+    bundle_dir = get_bundles_dir() / today_day
+
+    if rescan or not (bundle_dir / "manifest.json").exists():
+        bundler = SubstrateBundler(db=db, config=cfg)
+        with console.status(f"[cyan]Scanning recent activity for {today_day}...[/cyan]"):
+            bundler.build_bundles(days=2, rescan=rescan)
+
+    todo_payload = db.list_todos_for_day(today_day, include_carryover=True)
+    baton = str(todo_payload.get("baton") or "").strip()
+    baton_from = str(todo_payload.get("baton_from_day") or "").strip()
+    todos = list(todo_payload.get("todos") or [])
+
+    if baton:
+        baton_title = f"Baton from {baton_from}" if baton_from else "Yesterday's Baton"
+        console.print(Panel(baton, title=baton_title, border_style="yellow"))
+    else:
+        console.print(Panel("No prior folio baton yet. Start logging with `tacit log \"...\"`.", title="Baton", border_style="dim"))
+
+    if todos:
+        lines: list[str] = []
+        for idx, item in enumerate(todos, 1):
+            mark = "✓" if item.get("done") else " "
+            proj = f" [dim]({item['project']})[/dim]" if item.get("project") else ""
+            lines.append(f"{idx}. [{mark}] {item.get('text', '')}{proj}")
+        todo_body = "\n".join(lines)
+    else:
+        todo_body = "[dim]No todos for today yet.[/dim]"
+    console.print(Panel(todo_body, title=f"Todos — {today_day}", border_style="cyan"))
+
+    def _read_list(name: str) -> list[dict[str, Any]]:
+        path = bundle_dir / name
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    proofs = [x for x in _read_list("proofs.json") if x.get("curation") != "exclude"]
+    decisions = [x for x in _read_list("decisions.json") if x.get("curation") != "exclude"]
+    open_leads = [x for x in _read_list("open_leads.json") if x.get("curation") != "exclude"]
+
+    ev_rows = [
+        *[(("A", r)) for r in proofs],
+        *[(("B", r)) for r in decisions],
+        *[(("C", r)) for r in open_leads],
+    ]
+    ev_rows.sort(key=lambda pair: str(pair[1].get("occurred_at") or ""), reverse=True)
+
+    if ev_rows:
+        ev_lines: list[str] = []
+        for tier, row in ev_rows[:12]:
+            occ = str(row.get("occurred_at") or "")
+            hhmm = occ[11:16] if len(occ) >= 16 else "--:--"
+            star = "★ " if row.get("curation") == "star" else ""
+            src = str(row.get("source") or "")
+            proj = str(row.get("project") or "general")
+            title = str(row.get("title") or row.get("excerpt") or "").strip()[:90]
+            ev_lines.append(f"[bold]{tier}[/bold] {hhmm} [{src}] [cyan]{proj}[/cyan] · {star}{title}")
+        ev_body = "\n".join(ev_lines)
+        if len(ev_rows) > 12:
+            ev_body += f"\n[dim]... and {len(ev_rows) - 12} more event(s)[/dim]"
+    else:
+        ev_body = "[dim]No events captured today yet.[/dim]"
+    console.print(
+        Panel(
+            ev_body,
+            title=f"Today's Events ({today_day} · A={len(proofs)} B={len(decisions)} C={len(open_leads)})",
+            border_style="green",
+        )
+    )
+
+
+@app.command()
+def done(
+    target: str = typer.Argument(..., help="1-based todo index from `tacit today` or exact todo_id."),
+) -> None:
+    """Mark a todo item as done by its 1-based number or exact todo_id."""
+    cfg = load_config()
+    db = TacitDB()
+    today_day = _cli_today_str(cfg)
+    raw = target.strip()
+    clean_num = raw.lstrip("#")
+    todo_id = raw
+
+    if clean_num.isdigit():
+        idx = int(clean_num)
+        payload = db.list_todos_for_day(today_day, include_carryover=True)
+        todos = list(payload.get("todos") or [])
+        if idx < 1 or idx > len(todos):
+            console.print(f"[bold red]Error:[/bold red] Todo #{idx} not found (total {len(todos)} for {today_day}).")
+            raise typer.Exit(code=1)
+        todo_id = str(todos[idx - 1].get("todo_id") or "")
+
+    updated = db.toggle_daily_todo(todo_id, done=True)
+    if updated is None:
+        console.print(f"[bold red]Error:[/bold red] Todo not found: {raw}")
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]✓ Done:[/bold green] {updated.get('text', '')} [dim]({updated.get('todo_id', '')})[/dim]")
+
+
+@app.command()
+def log(
+    text: str = typer.Argument(..., help="Quick work note to record into today's live substrate."),
+    project: str = typer.Option("general", "-p", "--project", help="Project tag."),
+    tier: str = typer.Option("B", "-t", "--tier", help="Evidence tier: A, B, or C."),
+) -> None:
+    """Record a redacted manual work note and refresh today's substrate bundle."""
+    from datetime import datetime
+    from uuid import uuid4
+    from zoneinfo import ZoneInfo
+
+    from tacit.core.schemas import TraceEvent
+    from tacit.security.guardrails import TZ, iso, make_event_id, redact
+    from tacit.substrate.bundler import SubstrateBundler
+
+    clean_raw = (text or "").strip()
+    if not clean_raw:
+        console.print("[bold red]Error:[/bold red] Log text must not be empty.")
+        raise typer.Exit(code=1)
+    clean_tier = (tier or "B").strip().upper()
+    if clean_tier not in {"A", "B", "C"}:
+        console.print(f"[bold red]Error:[/bold red] Invalid tier '{tier}'. Choose A, B, or C.")
+        raise typer.Exit(code=1)
+
+    cfg = load_config()
+    try:
+        tz = ZoneInfo(cfg.timezone)
+    except Exception:
+        tz = TZ
+    now_dt = datetime.now(tz)
+    ev_day = now_dt.strftime("%Y-%m-%d")
+    occ_iso = iso(now_dt)
+    clean_text = redact(clean_raw)[:4000]
+    clean_title = redact(clean_text.splitlines()[0][:80])[:160]
+    clean_project = (project or "general").strip() or "general"
+    event_id = make_event_id("ingest", f"{occ_iso}:{uuid4().hex[:8]}", "user_note", clean_text)
+
+    ev = TraceEvent(
+        event_id=event_id,
+        source="ingest",
+        kind="user_note",
+        occurred_at=occ_iso,
+        day=ev_day,
+        thread_id=f"ingest:{ev_day}",
+        project=clean_project,
+        cwd="",
+        title=clean_title,
+        role="user",
+        excerpt=clean_text,
+        source_ref="cli:log",
+        time_basis="event_timestamp",
+        is_error=False,
+        truncated=len(clean_raw) > 4000,
+        metadata={"tier": clean_tier, "manual_ingest": True},
+    )
+    db = TacitDB()
+    db.upsert_events([ev])
+    bundler = SubstrateBundler(db=db, config=cfg)
+    bundler.refresh_single_day_bundle(ev_day)
+    console.print(
+        f"[bold green]Logged[/bold green] [cyan]{ev_day}[/cyan] · "
+        f"Tier [bold]{clean_tier}[/bold] · project=[cyan]{clean_project}[/cyan] · {clean_title}"
+    )
 
 
 if __name__ == "__main__":

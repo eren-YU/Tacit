@@ -1,17 +1,19 @@
-"""Tier A proof artifact collector and standalone ~/.tacit/inbox/ drop-in collector."""
+"""Config-driven file-rule proof collector and standalone ~/.tacit/inbox/ drop-in collector."""
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
 import time
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from tacit.collectors.base import BaseCollector, CollectorContext, CollectorResult, make_status
+from tacit.core.config import FileRuleConfig
 from tacit.core.schemas import TraceEvent
 from tacit.security.guardrails import (
     TZ,
@@ -49,10 +51,6 @@ _PROOF_SKIP_DIRS = {
 }
 
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_REPORT_MD_KEYWORDS = ("验收", "总结", "复盘", "报告", "实测", "台账", "ACCEPTANCE", "RESULTS", "SHA256SUMS")
-_JSON_PROOF_RE = re.compile(
-    r"(?i)(?:^result\.json$|_done\.json$|canary_summary\.json$|cost_summary\.json$|^benchmark_.*\.json$|^anchor_matrix.*\.json$)"
-)
 _INTERESTING_METRIC_KEYS = (
     "status",
     "all_gates_ok",
@@ -97,20 +95,31 @@ def _try_parse_dt(raw: Any, tz: Any) -> datetime | None:
         return None
 
 
-def _is_proof_file(path: Path, rel_parts: tuple[str, ...]) -> str | None:
-    name = path.name
-    rel_lower = "/".join(rel_parts).lower()
-    if name == "result.json":
-        if any(k in rel_lower for k in ("harbor-jobs/", "harbor-qa/", "delivered-harbor-qa/", "harbor-review/", "var/")):
-            return "harbor_result"
-        return None
-    if _JSON_PROOF_RE.search(name):
-        return "metric_json"
-    if name == "SHA256SUMS.txt" or (name == "manifest.md" and "deliveries" in rel_lower):
-        return "delivery_manifest"
-    if name.endswith(".md") and any(kw in name for kw in _REPORT_MD_KEYWORDS):
-        if any(k in rel_lower for k in ("reports/", "acceptance/", "deliveries/", "harbor-review/", "docs/03-")):
-            return "verified_report"
+def _match_glob(rel_posix: str, pattern: str) -> bool:
+    pat = (pattern or "").strip().replace("\\", "/")
+    if not pat:
+        return False
+    while pat.startswith("./"):
+        pat = pat[2:]
+    rel = rel_posix.replace("\\", "/").lstrip("./")
+    p_rel = PurePosixPath(rel)
+
+    candidates = [pat]
+    if pat.startswith("**/"):
+        candidates.append(pat[3:])
+    if "/**/" in pat:
+        candidates.append(pat.replace("/**/", "/"))
+
+    for cand in candidates:
+        if fnmatch.fnmatch(rel, cand) or p_rel.match(cand):
+            return True
+    return False
+
+
+def _match_file_rule(rel_posix: str, rules: list[FileRuleConfig]) -> FileRuleConfig | None:
+    for rule in rules:
+        if _match_glob(rel_posix, rule.glob):
+            return rule
     return None
 
 
@@ -129,7 +138,7 @@ def _extract_json_summary(data: dict[str, Any], name: str) -> tuple[str, bool, s
         if key in data and data[key] is not None and not isinstance(data[key], (dict, list)):
             parts.append(f"{key}={data[key]}")
 
-    # Extract concise Harbor reward_stats if present.
+    # Extract concise reward/eval stats if present.
     stats = data.get("stats")
     if isinstance(stats, dict):
         evals = stats.get("evals")
@@ -149,7 +158,7 @@ def _extract_json_summary(data: dict[str, Any], name: str) -> tuple[str, bool, s
                 if isinstance(exc, dict) and exc:
                     parts.append(f"exceptions={list(exc.keys())[:3]}")
 
-    # Also catch flat nested summary blocks (`counts`, `gates`, `funnel`).
+    # Also catch flat nested summary blocks (`counts`, `gates`, `summary`).
     for nested_key in ("counts", "gates", "summary"):
         nested = data.get(nested_key)
         if isinstance(nested, dict):
@@ -179,8 +188,49 @@ def _extract_text_summary(raw: str, name: str, max_chars: int = 900) -> str:
     return f"artifact: {name}\n{body}"
 
 
+def _resolve_valid_root(raw_root: str) -> Path | None:
+    root = Path(raw_root).expanduser()
+    if not root.exists() or not root.is_dir() or root.is_symlink() or sensitive_path(root):
+        return None
+    try:
+        return root.resolve()
+    except OSError:
+        return None
+
+
+def _build_root_rule_plan(ctx: CollectorContext) -> list[tuple[Path, list[FileRuleConfig]]]:
+    enabled_rules = [r for r in ctx.config.file_rules if r.enabled and (r.glob or "").strip()]
+    if not enabled_rules:
+        return []
+
+    default_rules = [r for r in enabled_rules if not (r.root or "").strip()]
+    custom_rules = [r for r in enabled_rules if (r.root or "").strip()]
+
+    grouped: dict[Path, list[FileRuleConfig]] = {}
+    if default_rules:
+        for raw_root in ctx.config.project_roots:
+            root_res = _resolve_valid_root(raw_root)
+            if root_res is None:
+                continue
+            bucket = grouped.setdefault(root_res, [])
+            existing_ids = {id(item) for item in bucket}
+            for rule in default_rules:
+                if id(rule) not in existing_ids:
+                    bucket.append(rule)
+                    existing_ids.add(id(rule))
+
+    for rule in custom_rules:
+        root_res = _resolve_valid_root(rule.root.strip())
+        if root_res is None:
+            continue
+        bucket = grouped.setdefault(root_res, [])
+        bucket.append(rule)
+
+    return list(grouped.items())
+
+
 class ProofArtifactCollector(BaseCollector):
-    """Scans discovered project roots for Tier A verified reports, DONE/canary/benchmark JSONs & manifests."""
+    """Evaluates user-configured file_rules across active project roots and custom directories."""
 
     source_name = "proof"
 
@@ -193,18 +243,13 @@ class ProofArtifactCollector(BaseCollector):
         events: list[TraceEvent] = []
         errors: list[str] = []
         limits = ""
+        seen_files: set[Path] = set()
 
-        for raw_root in ctx.config.project_roots:
+        plan = _build_root_rule_plan(ctx)
+        for root_res, rules in plan:
             if not ctx.has_time():
-                limits = "deadline reached during proof scan"
+                limits = "deadline reached during file-rule scan"
                 break
-            root = Path(raw_root).expanduser()
-            if not root.exists() or not root.is_dir() or root.is_symlink() or sensitive_path(root):
-                continue
-            try:
-                root_res = root.resolve()
-            except OSError:
-                continue
             project = infer_project_name(str(root_res))
             root_depth = len(root_res.parts)
             found_in_root = 0
@@ -220,10 +265,6 @@ class ProofArtifactCollector(BaseCollector):
                 else:
                     filtered_dirs: list[str] = []
                     for d in sorted(dirnames):
-                        # Keep .work only when it contains delivered QA results.
-                        if d == ".work" and depth == 0:
-                            filtered_dirs.append(d)
-                            continue
                         if d in _PROOF_SKIP_DIRS or d.startswith("."):
                             continue
                         child = cur / d
@@ -238,8 +279,11 @@ class ProofArtifactCollector(BaseCollector):
                     fpath = cur / fname
                     if fpath.is_symlink() or sensitive_path(fpath):
                         continue
-                    art_type = _is_proof_file(fpath, rel_parts + (fname,))
-                    if not art_type:
+                    rel_posix = "/".join(rel_parts + (fname,))
+                    matched_rule = _match_file_rule(rel_posix, rules)
+                    if matched_rule is None:
+                        continue
+                    if fpath in seen_files:
                         continue
                     try:
                         st = fpath.stat()
@@ -274,10 +318,12 @@ class ProofArtifactCollector(BaseCollector):
                     else:
                         summary = _extract_text_summary(raw_text, fname)
 
-                    if ev_dt < start or ev_dt > until or in_exclusion_window(ev_dt, ctx.config.privacy_exclusions):
+                    if ev_dt < start or ev_dt > until or in_exclusion_window(iso(ev_dt), ctx.config.privacy_exclusions):
                         continue
+
+                    seen_files.add(fpath)
                     rel_display = str(fpath.relative_to(root_res))
-                    tier = "C" if unfinished else "A"
+                    tier = "C" if unfinished else matched_rule.tier
                     ev = TraceEvent(
                         event_id=make_event_id(self.source_name, rel_display, str(st.st_size), ev_dt.isoformat()),
                         source=self.source_name,
@@ -295,7 +341,9 @@ class ProofArtifactCollector(BaseCollector):
                         is_error=False,
                         metadata={
                             "tier": tier,
-                            "artifact_type": art_type,
+                            "artifact_type": matched_rule.id,
+                            "rule_id": matched_rule.id,
+                            "rule_label": matched_rule.label,
                             "unfinished": unfinished,
                             "relative_path": rel_display,
                             "bytes": st.st_size,
